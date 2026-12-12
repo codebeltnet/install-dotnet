@@ -54,7 +54,10 @@ The root `dnx` launcher (`dnx.cmd` on Windows) is not versioned per SDK. `setup-
 - The reference is the launcher in the official .NET runtime archive released with that SDK, taken from the channel's `releases.json` and verified with the SHA512 published there. Starting with .NET 11, this archive contains the same launcher as the SDK archive and is about 40 MB instead of 200-320 MB.
 - Only `dnx` or `dnx.cmd` in the root of the active `dotnet` installation is replaced, and only when its content differs. The `dotnet` host, SDKs, runtimes, packs, templates, PATH and environment variables are not changed.
 - The verified launcher is cached in the runner tool cache, so later runs on the same runner compare files without downloading. The first check on a runner downloads the runtime archive once.
-- A replacement on a runner that is not GitHub-hosted is reported as a warning. If the launcher cannot be obtained or written, the action leaves it unchanged and reports a warning that explains why.
+- If an SDK newer than that SDK is installed, the launcher is left unchanged, so it is never downgraded.
+- On GitHub-hosted runners, a launcher that needs correction must be downloaded, verified and replaced; otherwise the action fails.
+- Self-hosted runners are never modified. When their launcher is missing or stale, the action reports a warning with the path of the verified launcher to copy into place.
+- When no official launcher is published for the SDK or platform, the action leaves the launcher unchanged and reports a warning that explains why.
 
 The runner must be able to reach `builds.dotnet.microsoft.com` the first time it checks a launcher.
 
