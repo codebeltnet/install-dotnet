@@ -47,6 +47,17 @@ Stable SDK requirements never accept prerelease SDKs. With `includePreview: 'tru
 
 This input controls installation, not which SDK the .NET CLI selects or which runtime an application uses. A repository's [`global.json`](https://learn.microsoft.com/en-us/dotnet/core/tools/global-json) still controls SDK selection, including version and roll-forward constraints. Without it, the CLI normally selects the highest installed SDK, including previews. Use a compatible `global.json` policy with `major` or `minor`; `patch` does not automatically install a different historical version pinned by that file. This action does not modify `global.json` or manage deployment runtime versions, and matching by major does not promise identical build output across SDK versions.
 
+### dnx launcher
+
+The root `dnx` launcher (`dnx.cmd` on Windows) is not versioned per SDK. `setup-dotnet` keeps any existing launcher when it adds an SDK, so an older SDK's launcher can stay active. Older launchers can report exit code 0 for a failing tool on Windows or fail under a consumer `global.json` pin on Linux and macOS. After the SDKs are ensured, the action aligns the launcher with the newest SDK it ensured:
+
+- The reference is the launcher in the official .NET runtime archive released with that SDK, taken from the channel's `releases.json` and verified with the SHA512 published there. Starting with .NET 11, this archive contains the same launcher as the SDK archive and is about 40 MB instead of 200-320 MB.
+- Only `dnx` or `dnx.cmd` in the root of the active `dotnet` installation is replaced, and only when its content differs. The `dotnet` host, SDKs, runtimes, packs, templates, PATH and environment variables are not changed.
+- The verified launcher is cached in the runner tool cache, so later runs on the same runner compare files without downloading. The first check on a runner downloads the runtime archive once.
+- A replacement on a runner that is not GitHub-hosted is reported as a warning. If the launcher cannot be obtained or written, the action leaves it unchanged and reports a warning that explains why.
+
+The runner must be able to reach `builds.dotnet.microsoft.com` the first time it checks a launcher.
+
 ### Outputs
 
 This action has no outputs.

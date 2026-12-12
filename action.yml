@@ -134,6 +134,17 @@ runs:
         }
       }
 
+      # The newest SDK this action ensures is the authority for the root dnx launcher.
+      $dnxSdkVersion = @(@($presentVersions) + @($missingVersions)) |
+        Sort-Object { [System.Management.Automation.SemanticVersion]$_ } -Descending |
+        Select-Object -First 1
+      $dnxSdk = [System.Management.Automation.SemanticVersion]$dnxSdkVersion
+      $dnxChannel = @(
+        $releaseIndex.'releases-index' |
+          Where-Object { $_.'channel-version' -eq "$($dnxSdk.Major).$($dnxSdk.Minor)" }
+      ) | Select-Object -First 1
+      $dnxReleasesJson = if ($null -eq $dnxChannel) { '' } else { $dnxChannel.'releases.json' }
+
       Write-Host "Version precision: $versionPrecision"
       Write-Host 'Resolved required .NET SDKs:'
       if ($null -ne $currentLtsChannel) {
@@ -149,6 +160,9 @@ runs:
       if ($presentVersions.Count -gt 0) {
         Write-Host "Already installed matching SDKs: $($presentVersions -join ', ')"
       }
+      Write-Host "dnx launcher authority: SDK $dnxSdkVersion"
+      "dnxSdkVersion=$dnxSdkVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8NoBOM -Append
+      "dnxReleasesJson=$dnxReleasesJson" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8NoBOM -Append
 
       if ($missingVersions.Count -eq 0) {
         Write-Host 'All required .NET SDKs are already installed.'
@@ -166,6 +180,143 @@ runs:
     uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
     with:
       dotnet-version: ${{ steps.resolveSdkPlan.outputs.missingVersions }}
+  - name: Align dnx launcher with the newest ensured .NET SDK
+    shell: pwsh
+    env:
+      CB_DOTNET_DNX_SDK_VERSION: ${{ steps.resolveSdkPlan.outputs.dnxSdkVersion }}
+      CB_DOTNET_DNX_RELEASES_JSON: ${{ steps.resolveSdkPlan.outputs.dnxReleasesJson }}
+    run: |
+      Set-StrictMode -Version Latest
+      $ErrorActionPreference = 'Stop'
+
+      # setup-dotnet installs with SkipNonVersionedFiles, which keeps an older root dnx launcher.
+      # Replace only that launcher with the official one shipped with the newest ensured SDK.
+      $sdkVersion = $env:CB_DOTNET_DNX_SDK_VERSION
+      $launcherName = if ($IsWindows) { 'dnx.cmd' } else { 'dnx' }
+
+      $dotnet = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($null -eq $dotnet) {
+        throw "dotnet was not found on PATH, so the dnx launcher for SDK $sdkVersion cannot be aligned. Check the preceding installation output."
+      }
+      $dotnetPath = $dotnet.Source
+      $dotnetTarget = [System.IO.File]::ResolveLinkTarget($dotnetPath, $true)
+      if ($null -ne $dotnetTarget) { $dotnetPath = $dotnetTarget.FullName }
+      $dotnetRoot = [System.IO.Path]::GetDirectoryName($dotnetPath)
+      if (-not (Test-Path -LiteralPath (Join-Path $dotnetRoot 'sdk' $sdkVersion 'dotnet.dll'))) {
+        throw "SDK $sdkVersion is not installed in the active dotnet root '$dotnetRoot'. Ensure the dotnet on PATH is the installation this action manages."
+      }
+      $launcherPath = Join-Path $dotnetRoot $launcherName
+
+      if ([string]::IsNullOrEmpty($env:RUNNER_TOOL_CACHE) -or [string]::IsNullOrEmpty($env:RUNNER_TEMP)) {
+        throw 'RUNNER_TOOL_CACHE and RUNNER_TEMP must be set by the GitHub Actions runner to align the dnx launcher.'
+      }
+      $rid = [System.Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier
+      $cachePath = Join-Path $env:RUNNER_TOOL_CACHE 'install-dotnet-dnx' $sdkVersion $rid $launcherName
+      $download = 'none'
+      if (-not (Test-Path -LiteralPath $cachePath)) {
+        if ([string]::IsNullOrEmpty($env:CB_DOTNET_DNX_RELEASES_JSON)) {
+          Write-Host "::warning title=dnx launcher not aligned::No release metadata channel was found for SDK $sdkVersion. '$launcherPath' was left unchanged."
+          return
+        }
+        $releases = Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON
+        $release = @($releases.releases | Where-Object { @($_.sdks.version) -contains $sdkVersion }) | Select-Object -First 1
+        if ($null -eq $release) {
+          throw "SDK $sdkVersion was not found in '$env:CB_DOTNET_DNX_RELEASES_JSON', so its official dnx launcher cannot be located."
+        }
+        $archiveName = if ($IsWindows) { "dotnet-runtime-$rid.zip" } else { "dotnet-runtime-$rid.tar.gz" }
+        $archive = @($release.runtime.files | Where-Object { $_.name -eq $archiveName }) | Select-Object -First 1
+        if ($null -eq $archive) {
+          Write-Host "::warning title=dnx launcher not aligned::.NET $($release.'release-version') does not publish $archiveName, so the official dnx launcher for SDK $sdkVersion cannot be obtained. '$launcherPath' was left unchanged."
+          return
+        }
+
+        $archivePath = Join-Path $env:RUNNER_TEMP "$([Guid]::NewGuid().ToString('N'))-$archiveName"
+        $reference = $null
+        $mode = $null
+        try {
+          Invoke-WebRequest -Uri $archive.url -OutFile $archivePath
+          $archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA512).Hash
+          if ($archiveHash -ne $archive.hash) {
+            throw "SHA512 mismatch for '$($archive.url)'. Expected $($archive.hash) from the official release metadata but downloaded $archiveHash. The archive was rejected."
+          }
+          $download = "$archiveName from .NET $($release.runtime.version) ($([Math]::Round((Get-Item -LiteralPath $archivePath).Length / 1MB, 1)) MB, SHA512 verified)"
+
+          $archiveStream = [System.IO.File]::OpenRead($archivePath)
+          try {
+            if ($IsWindows) {
+              $zip = [System.IO.Compression.ZipArchive]::new($archiveStream, [System.IO.Compression.ZipArchiveMode]::Read)
+              $entry = $zip.GetEntry($launcherName)
+              if ($null -ne $entry) {
+                $entryStream = $entry.Open()
+                $buffer = [System.IO.MemoryStream]::new()
+                $entryStream.CopyTo($buffer)
+                $entryStream.Dispose()
+                $reference = $buffer.ToArray()
+              }
+              $zip.Dispose()
+            } else {
+              $tar = [System.Formats.Tar.TarReader]::new([System.IO.Compression.GZipStream]::new($archiveStream, [System.IO.Compression.CompressionMode]::Decompress))
+              while ($null -ne ($entry = $tar.GetNextEntry())) {
+                if ($entry.Name -in @($launcherName, "./$launcherName")) {
+                  $buffer = [System.IO.MemoryStream]::new()
+                  $entry.DataStream.CopyTo($buffer)
+                  $reference = $buffer.ToArray()
+                  $mode = $entry.Mode
+                  break
+                }
+              }
+              $tar.Dispose()
+            }
+          }
+          finally {
+            $archiveStream.Dispose()
+          }
+        }
+        finally {
+          Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue
+        }
+
+        if ($null -eq $reference) {
+          Write-Host "::warning title=dnx launcher not aligned::$archiveName does not contain $launcherName, so the official dnx launcher for SDK $sdkVersion cannot be obtained without a full SDK download. '$launcherPath' was left unchanged."
+          return
+        }
+
+        $cacheDirectory = [System.IO.Path]::GetDirectoryName($cachePath)
+        New-Item -ItemType Directory -Path $cacheDirectory -Force | Out-Null
+        $pendingCachePath = "$cachePath.$([Guid]::NewGuid().ToString('N')).tmp"
+        [System.IO.File]::WriteAllBytes($pendingCachePath, $reference)
+        if ($null -ne $mode) { [System.IO.File]::SetUnixFileMode($pendingCachePath, $mode) }
+        Move-Item -LiteralPath $pendingCachePath -Destination $cachePath -Force
+      }
+
+      $reference = [System.IO.File]::ReadAllBytes($cachePath)
+      $current = if (Test-Path -LiteralPath $launcherPath) { [System.IO.File]::ReadAllBytes($launcherPath) } else { $null }
+      if ($null -ne $current -and [System.Convert]::ToBase64String($current) -ceq [System.Convert]::ToBase64String($reference)) {
+        $state = 'already current'
+      } else {
+        try {
+          [System.IO.File]::Copy($cachePath, $launcherPath, $true)
+          if (-not $IsWindows) { [System.IO.File]::SetUnixFileMode($launcherPath, [System.IO.File]::GetUnixFileMode($cachePath)) }
+        }
+        catch {
+          Write-Host "::warning title=dnx launcher not aligned::Unable to replace '$launcherPath' with the official dnx launcher for SDK $sdkVersion, so dnx may not match the installed SDKs. Grant write access to the dotnet root or use a user-owned DOTNET_INSTALL_DIR. $($_.Exception.Message)"
+          return
+        }
+        $state = if ($null -eq $current) { 'installed (was missing)' } else { 'replaced stale launcher' }
+        if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+          Write-Host "::warning title=dnx launcher updated::Replaced '$launcherPath' on this runner with the official launcher shipped with .NET SDK $sdkVersion."
+        }
+      }
+      Write-Host "dnx launcher: SDK $sdkVersion | dotnet root: $dotnetRoot | $state | download: $download"
+
+      $activeDnx = Get-Command dnx -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($null -ne $activeDnx) {
+        $activeTarget = [System.IO.File]::ResolveLinkTarget($activeDnx.Source, $true)
+        $activePath = if ($null -ne $activeTarget) { $activeTarget.FullName } else { $activeDnx.Source }
+        if ([System.IO.Path]::GetFullPath($activePath) -ne [System.IO.Path]::GetFullPath($launcherPath)) {
+          Write-Host "::warning title=dnx launcher shadowed::dnx on PATH resolves to '$activePath', not to '$launcherPath' of the active dotnet root."
+        }
+      }
 branding:
   icon: 'umbrella'
   color: 'blue'
