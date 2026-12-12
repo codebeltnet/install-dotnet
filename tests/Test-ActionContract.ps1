@@ -777,8 +777,8 @@ finally {
   Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
 }
 
-if ($actionText -notmatch '(?m)^    uses: actions/setup-dotnet@[0-9a-f]{40}(?:\s|$)') {
-  throw 'actions/setup-dotnet must be pinned to an immutable SHA.'
+if ($actionText -notmatch '(?m)^    uses: actions/setup-dotnet@(?:v\d+|[0-9a-f]{40})(?:\s|$)') {
+  throw 'actions/setup-dotnet must reference a floating major tag (for example v6) or an immutable SHA; GitHub cannot resolve other refs such as a bare major number.'
 }
 if ($actionText -notmatch '(?m)^  versionPrecision:\r?\n(?:    .*\r?\n)*?    default: ''major''') {
   throw 'versionPrecision must default to major in the action metadata.'
