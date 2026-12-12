@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Official launcher bytes used as regression fixtures must keep their exact line endings.
+tests/fixtures/stale-dnx/** -text

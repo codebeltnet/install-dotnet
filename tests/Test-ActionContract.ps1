@@ -205,6 +205,8 @@ function Invoke-ResolveSdkPlan {
     $rawOutput = Get-Content -LiteralPath $outputPath -Raw
     return [pscustomobject]@{
       MissingVersions = @(Get-GitHubOutputValues -Text $rawOutput -Name 'missingVersions')
+      DnxSdkVersion = @(Get-GitHubOutputValues -Text $rawOutput -Name 'dnxSdkVersion') -join ''
+      DnxReleasesJson = @(Get-GitHubOutputValues -Text $rawOutput -Name 'dnxReleasesJson') -join ''
       Log = $messages -join "`n"
     }
   }
@@ -251,6 +253,7 @@ function Invoke-ResolveSdkPlan {
 $stableAndPreviewChannels = @(
   [pscustomobject]@{
     'channel-version' = '8.0'
+    'releases.json' = 'https://example.invalid/8.0/releases.json'
     'latest-sdk' = '8.0.425'
     product = '.NET'
     'release-type' = 'lts'
@@ -258,6 +261,7 @@ $stableAndPreviewChannels = @(
   },
   [pscustomobject]@{
     'channel-version' = '9.0'
+    'releases.json' = 'https://example.invalid/9.0/releases.json'
     'latest-sdk' = '9.0.318'
     product = '.NET'
     'release-type' = 'sts'
@@ -265,6 +269,7 @@ $stableAndPreviewChannels = @(
   },
   [pscustomobject]@{
     'channel-version' = '10.0'
+    'releases.json' = 'https://example.invalid/10.0/releases.json'
     'latest-sdk' = '10.0.401'
     product = '.NET'
     'release-type' = 'lts'
@@ -272,6 +277,7 @@ $stableAndPreviewChannels = @(
   },
   [pscustomobject]@{
     'channel-version' = '11.0'
+    'releases.json' = 'https://example.invalid/11.0/releases.json'
     'latest-sdk' = '11.0.100-rc.1.26425.128'
     product = '.NET'
     'release-type' = 'sts'
@@ -279,6 +285,7 @@ $stableAndPreviewChannels = @(
   },
   [pscustomobject]@{
     'channel-version' = '7.0'
+    'releases.json' = 'https://example.invalid/7.0/releases.json'
     'latest-sdk' = '7.0.410'
     product = '.NET'
     'release-type' = 'sts'
@@ -363,6 +370,413 @@ foreach ($invalidPrecision in @('', 'latest', 'major.minor')) {
 Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels @() -InstalledSdkVersions @() } -Expected 'Unable to resolve the current GA LTS or STS .NET SDK'
 Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels $stableAndPreviewChannels -InstalledSdkVersions @('9.0.318', '10.0.401') -DotnetExitCode 42 } -Expected 'dotnet --list-sdks failed with exit code 42'
 
+$authorityCases = @(
+  @{ Name = 'an installed SDK newer than a missing one is the dnx authority'; Installed = @('10.0.401'); Preview = $false; Precision = 'major'; Expected = '10.0.401'; Channel = '10.0' },
+  @{ Name = 'a missing SDK is the dnx authority when it is the newest'; Installed = @('9.0.318'); Preview = $false; Precision = 'major'; Expected = '10.0.401'; Channel = '10.0' },
+  @{ Name = 'the reused installed patch, not the resolved latest SDK, is the dnx authority'; Installed = $olderPatches; Preview = $false; Precision = 'major'; Expected = '10.0.400'; Channel = '10.0' },
+  @{ Name = 'a missing preview SDK is the dnx authority when previews are requested'; Installed = @('9.0.318', '10.0.401'); Preview = $true; Precision = 'major'; Expected = '11.0.100-rc.1.26425.128'; Channel = '11.0' },
+  @{ Name = 'installed SDKs outside the ensured set do not become the dnx authority'; Installed = @('9.0.318', '10.0.401', '11.0.100-preview.1'); Preview = $false; Precision = 'major'; Expected = '10.0.401'; Channel = '10.0' },
+  @{ Name = 'the dnx authority uses semantic version order'; Installed = @('9.0.318', '10.0.99', '10.0.100'); Preview = $false; Precision = 'major'; Expected = '10.0.100'; Channel = '10.0' }
+)
+foreach ($case in $authorityCases) {
+  $result = Invoke-ResolveSdkPlan -ReleaseIndexChannels $stableAndPreviewChannels -InstalledSdkVersions $case.Installed -IncludePreview:$case.Preview -VersionPrecision $case.Precision
+  Assert-Equal -Actual $result.DnxSdkVersion -Expected $case.Expected -Message $case.Name
+  Assert-Equal -Actual $result.DnxReleasesJson -Expected "https://example.invalid/$($case.Channel)/releases.json" -Message "$($case.Name): release metadata must come from the authority's channel."
+  Assert-Contains -Text $result.Log -Expected "dnx launcher authority: SDK $($case.Expected)" -Message 'Diagnostics must identify the dnx launcher authority.'
+}
+$otherMinorAuthority = Invoke-ResolveSdkPlan -ReleaseIndexChannels $stableAndPreviewChannels -InstalledSdkVersions @('9.0.318', '10.1.100') -IncludePreview:$false
+Assert-Equal -Actual $otherMinorAuthority.DnxSdkVersion -Expected '10.1.100' -Message 'A reused SDK from another minor channel remains the dnx authority.'
+Assert-Equal -Actual $otherMinorAuthority.DnxReleasesJson -Expected '' -Message 'An authority without a published channel must not borrow another channel''s release metadata.'
+
+$launcherName = if ($IsWindows) { 'dnx.cmd' } else { 'dnx' }
+$runtimeIdentifier = [System.Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier
+$archiveName = if ($IsWindows) { "dotnet-runtime-$runtimeIdentifier.zip" } else { "dotnet-runtime-$runtimeIdentifier.tar.gz" }
+$officialLauncher = [System.Text.Encoding]::ASCII.GetBytes("official launcher for SDK 11.0.101`r`nendlocal & exit /b %ERRORLEVEL%`r`n")
+$staleLauncher = [System.Text.Encoding]::ASCII.GetBytes("stale launcher`r`nendlocal`r`n")
+$executableMode = [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute, GroupRead, GroupExecute, OtherRead, OtherExecute'
+
+function New-RuntimeArchive {
+  param(
+    [string] $Path,
+    [byte[]] $Launcher
+  )
+
+  $file = [System.IO.File]::Create($Path)
+  try {
+    if ($IsWindows) {
+      $zip = [System.IO.Compression.ZipArchive]::new($file, [System.IO.Compression.ZipArchiveMode]::Create)
+      $hostEntry = $zip.CreateEntry('dotnet.exe').Open()
+      $hostEntry.Write([byte[]](1, 2, 3), 0, 3)
+      $hostEntry.Dispose()
+      if ($null -ne $Launcher) {
+        $entry = $zip.CreateEntry($launcherName).Open()
+        $entry.Write($Launcher, 0, $Launcher.Length)
+        $entry.Dispose()
+      }
+      $zip.Dispose()
+    }
+    else {
+      $gzip = [System.IO.Compression.GZipStream]::new($file, [System.IO.Compression.CompressionLevel]::Fastest)
+      $tar = [System.Formats.Tar.TarWriter]::new($gzip, [System.Formats.Tar.TarEntryFormat]::Pax, $false)
+      $hostEntry = [System.Formats.Tar.PaxTarEntry]::new([System.Formats.Tar.TarEntryType]::RegularFile, './dotnet')
+      $hostEntry.DataStream = [System.IO.MemoryStream]::new([byte[]](1, 2, 3))
+      $tar.WriteEntry($hostEntry)
+      if ($null -ne $Launcher) {
+        $entry = [System.Formats.Tar.PaxTarEntry]::new([System.Formats.Tar.TarEntryType]::RegularFile, "./$launcherName")
+        $entry.Mode = $executableMode
+        $entry.DataStream = [System.IO.MemoryStream]::new($Launcher)
+        $tar.WriteEntry($entry)
+      }
+      $tar.Dispose()
+      $gzip.Dispose()
+    }
+  }
+  finally {
+    $file.Dispose()
+  }
+}
+
+function New-LauncherSandbox {
+  param(
+    [AllowNull()] [byte[]] $CurrentLauncher,
+    [string] $SdkVersion = '11.0.101',
+    [switch] $SdkMissing
+  )
+
+  $root = Join-Path ([System.IO.Path]::GetTempPath()) "install-dotnet-dnx-$([Guid]::NewGuid().ToString('N'))"
+  $dotnetRoot = Join-Path $root 'dotnet root'
+  New-Item -ItemType Directory -Path (Join-Path $dotnetRoot 'sdk') -Force | Out-Null
+  New-Item -ItemType Directory -Path (Join-Path $root 'toolcache') | Out-Null
+  New-Item -ItemType Directory -Path (Join-Path $root 'temp') | Out-Null
+  $dotnetName = if ($IsWindows) { 'dotnet.exe' } else { 'dotnet' }
+  [System.IO.File]::WriteAllBytes((Join-Path $dotnetRoot $dotnetName), [byte[]](0))
+  if (-not $SdkMissing) {
+    New-Item -ItemType Directory -Path (Join-Path $dotnetRoot 'sdk' $SdkVersion) | Out-Null
+    [System.IO.File]::WriteAllBytes((Join-Path $dotnetRoot 'sdk' $SdkVersion 'dotnet.dll'), [byte[]](0))
+  }
+  if ($null -ne $CurrentLauncher) {
+    [System.IO.File]::WriteAllBytes((Join-Path $dotnetRoot $launcherName), $CurrentLauncher)
+    if (-not $IsWindows) {
+      [System.IO.File]::SetUnixFileMode((Join-Path $dotnetRoot $launcherName), $executableMode)
+    }
+  }
+
+  return [pscustomobject]@{
+    Root = $root
+    DotnetRoot = $dotnetRoot
+    DotnetPath = Join-Path $dotnetRoot $dotnetName
+    LauncherPath = Join-Path $dotnetRoot $launcherName
+    ToolCache = Join-Path $root 'toolcache'
+    CachePath = Join-Path $root 'toolcache' 'install-dotnet-dnx' $SdkVersion $runtimeIdentifier $launcherName
+  }
+}
+
+function Remove-LauncherSandbox {
+  param([object] $Sandbox)
+
+  $tempPath = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
+  $resolvedRoot = [System.IO.Path]::GetFullPath($Sandbox.Root)
+  if (-not $resolvedRoot.StartsWith($tempPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to remove launcher sandbox outside the temporary directory: $resolvedRoot"
+  }
+  Get-ChildItem -LiteralPath $resolvedRoot -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }
+  Remove-Item -LiteralPath $resolvedRoot -Recurse -Force
+}
+
+function New-ReleaseMetadata {
+  param(
+    [string] $ArchivePath,
+    [string] $SdkVersion = '11.0.101',
+    [string] $ArchiveName = $archiveName,
+    [string] $Hash
+  )
+
+  if ([string]::IsNullOrEmpty($Hash)) {
+    $Hash = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA512).Hash.ToLowerInvariant()
+  }
+  return [pscustomobject]@{
+    releases = @(
+      [pscustomobject]@{
+        'release-version' = '11.0.2'
+        sdks = @([pscustomobject]@{ version = '11.0.200' })
+        runtime = [pscustomobject]@{ version = '11.0.2'; files = @() }
+      },
+      [pscustomobject]@{
+        'release-version' = '11.0.1'
+        sdks = @([pscustomobject]@{ version = $SdkVersion }, [pscustomobject]@{ version = '11.0.100' })
+        runtime = [pscustomobject]@{
+          version = '11.0.1'
+          files = @([pscustomobject]@{ name = $ArchiveName; url = 'https://example.invalid/dotnet-runtime-archive'; hash = $Hash })
+        }
+      }
+    )
+  }
+}
+
+function Invoke-AlignDnxLauncher {
+  param(
+    [object] $Sandbox,
+    [object] $Releases,
+    [string] $ArchivePath,
+    [string] $SdkVersion = '11.0.101',
+    [string] $ReleasesJson = 'https://example.invalid/11.0/releases.json',
+    [string] $RunnerEnvironment = 'github-hosted',
+    [string] $DotnetPath = $Sandbox.DotnetPath,
+    [string] $ActiveDnxPath = $Sandbox.LauncherPath
+  )
+
+  $alignScript = Get-RunScript -StepName 'Align dnx launcher with the newest ensured .NET SDK'
+  $replacements = [ordered]@{
+    '$dotnet = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1' = '$dotnet = [pscustomobject]@{ Source = $script:mockDotnetPath }'
+    '$releases = Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON' = '$script:mockMetadataRequests++; $releases = $script:mockReleases'
+    'Invoke-WebRequest -Uri $archive.url -OutFile $archivePath' = '$script:mockDownloads++; Copy-Item -LiteralPath $script:mockArchivePath -Destination $archivePath'
+    '$activeDnx = Get-Command dnx -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1' = '$activeDnx = if ($script:mockActiveDnxPath) { [pscustomobject]@{ Source = $script:mockActiveDnxPath } } else { $null }'
+  }
+  foreach ($replacement in $replacements.GetEnumerator()) {
+    if (-not $alignScript.Contains($replacement.Key)) {
+      throw "The dnx alignment step no longer contains the mocked line: $($replacement.Key)"
+    }
+    $alignScript = $alignScript.Replace($replacement.Key, $replacement.Value)
+  }
+
+  $script:mockDotnetPath = $DotnetPath
+  $script:mockActiveDnxPath = $ActiveDnxPath
+  $script:mockReleases = $Releases
+  $script:mockArchivePath = $ArchivePath
+  $script:mockMetadataRequests = 0
+  $script:mockDownloads = 0
+
+  $variables = @{
+    CB_DOTNET_DNX_SDK_VERSION = $SdkVersion
+    CB_DOTNET_DNX_RELEASES_JSON = $ReleasesJson
+    RUNNER_TOOL_CACHE = $Sandbox.ToolCache
+    RUNNER_TEMP = Join-Path $Sandbox.Root 'temp'
+    RUNNER_ENVIRONMENT = $RunnerEnvironment
+  }
+  $previous = @{}
+  foreach ($name in $variables.Keys) {
+    $previous[$name] = [Environment]::GetEnvironmentVariable($name)
+    [Environment]::SetEnvironmentVariable($name, $variables[$name])
+  }
+  try {
+    $messages = @(& { Invoke-Expression $alignScript } 6>&1)
+    return [pscustomobject]@{
+      Log = $messages -join "`n"
+      Downloads = $script:mockDownloads
+      MetadataRequests = $script:mockMetadataRequests
+    }
+  }
+  finally {
+    foreach ($name in $variables.Keys) {
+      [Environment]::SetEnvironmentVariable($name, $previous[$name])
+    }
+  }
+}
+
+function Assert-LauncherBytes {
+  param(
+    [string] $Path,
+    [byte[]] $Expected,
+    [string] $Message
+  )
+
+  if (-not (Test-Path -LiteralPath $Path)) {
+    throw "$Message The launcher does not exist: $Path"
+  }
+  if ([System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($Path)) -cne [System.Convert]::ToBase64String($Expected)) {
+    throw "$Message The launcher content differs: $Path"
+  }
+  if (-not $IsWindows -and [System.IO.File]::GetUnixFileMode($Path) -ne $executableMode) {
+    throw "$Message The launcher must keep the official executable mode: $Path"
+  }
+}
+
+$fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) "install-dotnet-archives-$([Guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $fixtureRoot | Out-Null
+try {
+  $runtimeArchive = Join-Path $fixtureRoot $archiveName
+  New-RuntimeArchive -Path $runtimeArchive -Launcher $officialLauncher
+  $launcherlessArchive = Join-Path $fixtureRoot "launcherless-$archiveName"
+  New-RuntimeArchive -Path $launcherlessArchive -Launcher $null
+  $releases = New-ReleaseMetadata -ArchivePath $runtimeArchive
+
+  # A stale launcher is replaced with the official bytes; a second run is a cached no-op.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+  try {
+    $first = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive
+    Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $officialLauncher -Message 'A stale dnx launcher must be replaced with the official launcher.'
+    Assert-Equal -Actual $first.Downloads -Expected 1 -Message 'A stale launcher requires exactly one verified runtime archive download.'
+    Assert-Contains -Text $first.Log -Expected 'replaced stale launcher' -Message 'Diagnostics must state that the launcher was corrected.'
+    Assert-Contains -Text $first.Log -Expected "dotnet root: $($sandbox.DotnetRoot)" -Message 'Diagnostics must identify the dotnet root.'
+    Assert-Contains -Text $first.Log -Expected 'SDK 11.0.101' -Message 'Diagnostics must identify the launcher authority.'
+    Assert-Contains -Text $first.Log -Expected "$archiveName from .NET 11.0.1" -Message 'Diagnostics must identify the additional download.'
+    Assert-Contains -Text $first.Log -Expected 'SHA512 verified' -Message 'Diagnostics must state that the download was verified.'
+    if ($first.Log.Contains('::warning')) {
+      throw "A hosted runner correction must not emit warnings. Log: $($first.Log)"
+    }
+    Assert-LauncherBytes -Path $sandbox.CachePath -Expected $officialLauncher -Message 'The verified launcher must be cached for the runner.'
+    if (@(Get-ChildItem -LiteralPath (Join-Path $sandbox.Root 'temp')).Count -ne 0) {
+      throw 'The downloaded runtime archive must be removed.'
+    }
+    if (@(Get-ChildItem -LiteralPath $sandbox.DotnetRoot -File).Count -ne 2) {
+      throw 'Only the dnx launcher may be added to or changed in the dotnet root.'
+    }
+
+    $writeTime = (Get-Item -LiteralPath $sandbox.LauncherPath).LastWriteTimeUtc
+    Start-Sleep -Milliseconds 50
+    $second = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive
+    Assert-Equal -Actual $second.Downloads -Expected 0 -Message 'Repeated execution must not download the runtime archive again.'
+    Assert-Equal -Actual $second.MetadataRequests -Expected 0 -Message 'Repeated execution must not query release metadata again.'
+    Assert-Equal -Actual (Get-Item -LiteralPath $sandbox.LauncherPath).LastWriteTimeUtc -Expected $writeTime -Message 'Repeated execution must not rewrite the launcher.'
+    Assert-Contains -Text $second.Log -Expected 'already current | download: none' -Message 'Diagnostics must state that the launcher was already current.'
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # An already-correct launcher is verified but never rewritten.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $officialLauncher
+  try {
+    $writeTime = (Get-Item -LiteralPath $sandbox.LauncherPath).LastWriteTimeUtc
+    Start-Sleep -Milliseconds 50
+    $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -RunnerEnvironment 'self-hosted'
+    Assert-Equal -Actual (Get-Item -LiteralPath $sandbox.LauncherPath).LastWriteTimeUtc -Expected $writeTime -Message 'An already-correct launcher must not be rewritten.'
+    Assert-Contains -Text $result.Log -Expected 'already current' -Message 'Diagnostics must state that the launcher was already current.'
+    if ($result.Log.Contains('::warning')) {
+      throw "An unchanged self-hosted installation must not emit warnings. Log: $($result.Log)"
+    }
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # A missing launcher is installed from the official archive.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $null
+  try {
+    $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -ActiveDnxPath $null
+    Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $officialLauncher -Message 'A missing dnx launcher must be installed.'
+    Assert-Contains -Text $result.Log -Expected 'installed (was missing)' -Message 'Diagnostics must state that the launcher was missing.'
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # Modifying a self-hosted runner's installation is announced.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+  try {
+    $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -RunnerEnvironment 'self-hosted'
+    Assert-Contains -Text $result.Log -Expected "::warning title=dnx launcher updated::Replaced '$($sandbox.LauncherPath)'" -Message 'Self-hosted runner changes must not be silent.'
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # A launcher shadowed on PATH is reported.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $officialLauncher
+  try {
+    $shadow = Join-Path $sandbox.Root $launcherName
+    [System.IO.File]::WriteAllBytes($shadow, $officialLauncher)
+    $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -ActiveDnxPath $shadow
+    Assert-Contains -Text $result.Log -Expected "::warning title=dnx launcher shadowed::dnx on PATH resolves to '$shadow'" -Message 'A shadowed launcher must be reported.'
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  if (-not $IsWindows) {
+    # A symlinked dotnet on PATH resolves to its real installation root.
+    $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+    try {
+      $link = Join-Path $sandbox.Root 'dotnet'
+      New-Item -ItemType SymbolicLink -Path $link -Target $sandbox.DotnetPath | Out-Null
+      Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -DotnetPath $link | Out-Null
+      Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $officialLauncher -Message 'The launcher must be aligned in the real dotnet root behind a symlink.'
+      if (Test-Path -LiteralPath (Join-Path $sandbox.Root $launcherName)) {
+        throw 'The launcher must not be written next to the dotnet symlink.'
+      }
+    }
+    finally {
+      Remove-LauncherSandbox -Sandbox $sandbox
+    }
+  }
+
+  # Integrity failures reject the archive and change nothing.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+  try {
+    $tampered = New-ReleaseMetadata -ArchivePath $runtimeArchive -Hash ('0' * 128)
+    Assert-Throws -Action { Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $tampered -ArchivePath $runtimeArchive } -Expected 'SHA512 mismatch'
+    Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $staleLauncher -Message 'A rejected archive must not change the launcher.'
+    if (Test-Path -LiteralPath $sandbox.CachePath) {
+      throw 'A rejected archive must not be cached.'
+    }
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # Missing official sources leave the launcher unchanged with an actionable warning.
+  $unavailableCases = @(
+    @{ Name = 'an archive without a launcher'; Releases = (New-ReleaseMetadata -ArchivePath $launcherlessArchive); Archive = $launcherlessArchive; ReleasesJson = 'https://example.invalid/11.0/releases.json'; Expected = "$archiveName does not contain $launcherName" },
+    @{ Name = 'an unpublished runtime identifier'; Releases = (New-ReleaseMetadata -ArchivePath $runtimeArchive -ArchiveName 'dotnet-runtime-other-rid.zip'); Archive = $runtimeArchive; ReleasesJson = 'https://example.invalid/11.0/releases.json'; Expected = "does not publish $archiveName" },
+    @{ Name = 'an authority without release metadata'; Releases = $releases; Archive = $runtimeArchive; ReleasesJson = ''; Expected = 'No release metadata channel was found for SDK 11.0.101' }
+  )
+  foreach ($case in $unavailableCases) {
+    $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+    try {
+      $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $case.Releases -ArchivePath $case.Archive -ReleasesJson $case.ReleasesJson
+      Assert-Contains -Text $result.Log -Expected '::warning title=dnx launcher not aligned::' -Message "$($case.Name) must be reported as a warning."
+      Assert-Contains -Text $result.Log -Expected $case.Expected -Message "$($case.Name) must explain why the launcher was not aligned."
+      Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $staleLauncher -Message "$($case.Name) must leave the launcher unchanged."
+    }
+    finally {
+      Remove-LauncherSandbox -Sandbox $sandbox
+    }
+  }
+
+  # Incoherent installations fail fast.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+  try {
+    Assert-Throws -Action { Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -SdkVersion '11.0.300' } -Expected "SDK 11.0.300 is not installed in the active dotnet root '$($sandbox.DotnetRoot)'"
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher -SdkVersion '11.0.150'
+  try {
+    Assert-Throws -Action { Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -SdkVersion '11.0.150' } -Expected "SDK 11.0.150 was not found in 'https://example.invalid/11.0/releases.json'"
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # A launcher that cannot be replaced is reported with guidance and left unchanged. Root ignores Unix permissions, so skip it there.
+  $canDenyWrites = $IsWindows -or ((& id -u) -ne '0')
+  if ($canDenyWrites) {
+    $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+    try {
+      if ($IsWindows) {
+        (Get-Item -LiteralPath $sandbox.LauncherPath).IsReadOnly = $true
+      }
+      else {
+        [System.IO.File]::SetUnixFileMode($sandbox.LauncherPath, [System.IO.UnixFileMode]'UserRead, GroupRead, OtherRead')
+      }
+      $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive
+      Assert-Contains -Text $result.Log -Expected "::warning title=dnx launcher not aligned::Unable to replace '$($sandbox.LauncherPath)'" -Message 'A read-only launcher must be reported.'
+      Assert-Contains -Text $result.Log -Expected 'DOTNET_INSTALL_DIR' -Message 'The warning must explain how to resolve the problem.'
+      Assert-Equal -Actual ([System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($sandbox.LauncherPath))) -Expected ([System.Convert]::ToBase64String($staleLauncher)) -Message 'A read-only launcher must remain unchanged.'
+    }
+    finally {
+      if (-not $IsWindows) {
+        [System.IO.File]::SetUnixFileMode($sandbox.LauncherPath, $executableMode)
+      }
+      Remove-LauncherSandbox -Sandbox $sandbox
+    }
+  }
+}
+finally {
+  Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
+}
+
 if ($actionText -notmatch '(?m)^    uses: actions/setup-dotnet@[0-9a-f]{40}(?:\s|$)') {
   throw 'actions/setup-dotnet must be pinned to an immutable SHA.'
 }
@@ -379,5 +793,12 @@ Assert-Contains -Text $readmeText -Expected 'preview/go-live' -Message 'README m
 Assert-Contains -Text $readmeText -Expected 'versionPrecision' -Message 'README must document the precision input.'
 Assert-Contains -Text $readmeText -Expected 'For applications, we recommend `patch`' -Message 'README must recommend patch precision for applications.'
 Assert-Contains -Text $readmeText -Expected 'For libraries and other uses, keep the default `major`' -Message 'README must recommend the default for other uses.'
+Assert-Contains -Text $readmeText -Expected '### dnx launcher' -Message 'README must document dnx launcher alignment.'
+Assert-Contains -Text $actionText -Expected 'CB_DOTNET_DNX_SDK_VERSION: ${{ steps.resolveSdkPlan.outputs.dnxSdkVersion }}' -Message 'The dnx authority must reach the launcher step through an environment variable.'
+$setupIndex = $actionText.IndexOf('uses: actions/setup-dotnet@')
+$alignIndex = $actionText.IndexOf('- name: Align dnx launcher with the newest ensured .NET SDK')
+if ($alignIndex -lt $setupIndex) {
+  throw 'The dnx launcher must be aligned after setup-dotnet installs missing SDKs.'
+}
 
 Write-Host 'install-dotnet action contract passed.'
