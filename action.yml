@@ -177,7 +177,7 @@ runs:
       }
   - if: steps.resolveSdkPlan.outputs.missingVersions != ''
     name: Install missing .NET SDKs
-    uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+    uses: actions/setup-dotnet@6
     with:
       dotnet-version: ${{ steps.resolveSdkPlan.outputs.missingVersions }}
   - name: Align dnx launcher with the newest ensured .NET SDK
