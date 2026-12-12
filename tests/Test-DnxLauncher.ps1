@@ -167,8 +167,11 @@ switch ($Phase) {
     }
 
     $fixture = if ($IsWindows) { Join-Path $PSScriptRoot 'fixtures' 'stale-dnx' 'sdk-10.0.405-win-x64' 'dnx.cmd' } else { Join-Path $PSScriptRoot 'fixtures' 'stale-dnx' 'sdk-10.0.116-linux-x64' 'dnx' }
-    Copy-Item -LiteralPath $fixture -Destination $launcherPath -Force
-    if (-not $IsWindows) { & chmod 755 $launcherPath }
+    # Rewrite in place: hosted Linux dotnet roots are writable but not owned by the runner user.
+    [System.IO.File]::WriteAllBytes($launcherPath, [System.IO.File]::ReadAllBytes($fixture))
+    if (-not $IsWindows -and -not ([System.IO.File]::GetUnixFileMode($launcherPath) -band [System.IO.UnixFileMode]::UserExecute)) {
+      & chmod 755 $launcherPath
+    }
     Write-Host "Planted the stale official launcher $fixture."
 
     # Prove that the fixture reproduces the defect, so a later pass is meaningful.
