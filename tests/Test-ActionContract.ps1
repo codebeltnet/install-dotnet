@@ -440,6 +440,7 @@ function New-LauncherSandbox {
   param(
     [AllowNull()] [byte[]] $CurrentLauncher,
     [string] $SdkVersion = '11.0.101',
+    [string[]] $OtherSdkDirectories = @(),
     [switch] $SdkMissing
   )
 
@@ -453,6 +454,9 @@ function New-LauncherSandbox {
   if (-not $SdkMissing) {
     New-Item -ItemType Directory -Path (Join-Path $dotnetRoot 'sdk' $SdkVersion) | Out-Null
     [System.IO.File]::WriteAllBytes((Join-Path $dotnetRoot 'sdk' $SdkVersion 'dotnet.dll'), [byte[]](0))
+  }
+  foreach ($directory in $OtherSdkDirectories) {
+    New-Item -ItemType Directory -Path (Join-Path $dotnetRoot 'sdk' $directory) | Out-Null
   }
   if ($null -ne $CurrentLauncher) {
     [System.IO.File]::WriteAllBytes((Join-Path $dotnetRoot $launcherName), $CurrentLauncher)
@@ -522,7 +526,8 @@ function Invoke-AlignDnxLauncher {
     [string] $ReleasesJson = 'https://example.invalid/11.0/releases.json',
     [string] $RunnerEnvironment = 'github-hosted',
     [string] $DotnetPath = $Sandbox.DotnetPath,
-    [string] $ActiveDnxPath = $Sandbox.LauncherPath
+    [string] $ActiveDnxPath = $Sandbox.LauncherPath,
+    [System.Collections.IDictionary] $ExtraReplacements = @{}
   )
 
   $alignScript = Get-RunScript -StepName 'Align dnx launcher with the newest ensured .NET SDK'
@@ -531,6 +536,9 @@ function Invoke-AlignDnxLauncher {
     '$releases = Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON' = '$script:mockMetadataRequests++; $releases = $script:mockReleases'
     'Invoke-WebRequest -Uri $archive.url -OutFile $archivePath' = '$script:mockDownloads++; Copy-Item -LiteralPath $script:mockArchivePath -Destination $archivePath'
     '$activeDnx = Get-Command dnx -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1' = '$activeDnx = if ($script:mockActiveDnxPath) { [pscustomobject]@{ Source = $script:mockActiveDnxPath } } else { $null }'
+  }
+  foreach ($extra in $ExtraReplacements.GetEnumerator()) {
+    $replacements[$extra.Key] = $extra.Value
   }
   foreach ($replacement in $replacements.GetEnumerator()) {
     if (-not $alignScript.Contains($replacement.Key)) {
@@ -661,11 +669,74 @@ try {
     Remove-LauncherSandbox -Sandbox $sandbox
   }
 
-  # Modifying a self-hosted runner's installation is announced.
+  # Self-hosted runners: a stale or missing launcher is reported with the verified replacement, never modified.
+  foreach ($current in @($staleLauncher, $null)) {
+    $sandbox = New-LauncherSandbox -CurrentLauncher $current
+    try {
+      $activeDnxPath = if ($null -eq $current) { '' } else { $sandbox.LauncherPath }
+      $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -RunnerEnvironment 'self-hosted' -ActiveDnxPath $activeDnxPath
+      if ($null -eq $current) {
+        if (Test-Path -LiteralPath $sandbox.LauncherPath) {
+          throw 'A missing launcher must not be created on a self-hosted runner.'
+        }
+      }
+      else {
+        Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $staleLauncher -Message 'A stale launcher on a self-hosted runner must not be modified.'
+      }
+      Assert-Contains -Text $result.Log -Expected "::warning title=dnx launcher out of date::'$($sandbox.LauncherPath)'" -Message 'A stale self-hosted launcher must be reported.'
+      Assert-Contains -Text $result.Log -Expected "copy the verified launcher '$($sandbox.CachePath)'" -Message 'The self-hosted warning must name the verified replacement.'
+      Assert-Contains -Text $result.Log -Expected 'left unchanged: self-hosted runner' -Message 'The summary must not claim a correction on a self-hosted runner.'
+      Assert-LauncherBytes -Path $sandbox.CachePath -Expected $officialLauncher -Message 'The verified launcher must be available for the documented manual update.'
+    }
+    finally {
+      Remove-LauncherSandbox -Sandbox $sandbox
+    }
+  }
+
+  # Self-hosted runners: failing to obtain the official launcher is a warning and changes nothing.
   $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
   try {
-    $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -RunnerEnvironment 'self-hosted'
-    Assert-Contains -Text $result.Log -Expected "::warning title=dnx launcher updated::Replaced '$($sandbox.LauncherPath)'" -Message 'Self-hosted runner changes must not be silent.'
+    $tampered = New-ReleaseMetadata -ArchivePath $runtimeArchive -Hash ('0' * 128)
+    $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $tampered -ArchivePath $runtimeArchive -RunnerEnvironment 'self-hosted'
+    Assert-Contains -Text $result.Log -Expected '::warning title=dnx launcher not checked::Unable to obtain the official dnx launcher for SDK 11.0.101: SHA512 mismatch' -Message 'A self-hosted acquisition failure must be reported as a warning.'
+    Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $staleLauncher -Message 'A self-hosted acquisition failure must leave the launcher unchanged.'
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # No downgrades: a newer installed SDK keeps its launcher, without any download.
+  foreach ($newerSdk in @('11.0.200', '12.0.100-preview.1.26101.1')) {
+    $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher -OtherSdkDirectories @($newerSdk)
+    try {
+      $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive
+      Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $staleLauncher -Message "A launcher must not be downgraded while SDK $newerSdk is installed."
+      Assert-Equal -Actual $result.Downloads -Expected 0 -Message 'A skipped launcher must not trigger a download.'
+      Assert-Equal -Actual $result.MetadataRequests -Expected 0 -Message 'A skipped launcher must not query release metadata.'
+      Assert-Contains -Text $result.Log -Expected "left unchanged: newer SDK $newerSdk is installed" -Message 'The summary must explain why the launcher was left unchanged.'
+    }
+    finally {
+      Remove-LauncherSandbox -Sandbox $sandbox
+    }
+  }
+
+  # Older SDKs, the authority's own prerelease and non-SDK folders do not block a correction.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher -OtherSdkDirectories @('10.0.405', '11.0.101-rc.2.26501.1', 'NuGetFallbackFolder')
+  try {
+    Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive | Out-Null
+    Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $officialLauncher -Message 'Only a newer SDK may prevent a correction.'
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # GitHub-hosted runners: failing to acquire or activate a required correction fails the action.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+  try {
+    Assert-Throws -Action { Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath (Join-Path $fixtureRoot 'unavailable.zip') } -Expected 'unavailable.zip'
+    Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $staleLauncher -Message 'A failed download must leave the launcher unchanged.'
+    $notActivated = @{ '[System.IO.File]::WriteAllBytes($launcherPath, $reference)' = '[System.IO.File]::WriteAllBytes($launcherPath, [byte[]](0))' }
+    Assert-Throws -Action { Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -ExtraReplacements $notActivated } -Expected "'$($sandbox.LauncherPath)' still differs from the official dnx launcher for SDK 11.0.101 after replacement."
   }
   finally {
     Remove-LauncherSandbox -Sandbox $sandbox
@@ -697,6 +768,25 @@ try {
     }
     finally {
       Remove-LauncherSandbox -Sandbox $sandbox
+    }
+
+    # Content is rewritten in place; the mode changes only when execute permission is missing,
+    # because hosted Linux roots are writable without being owned by the runner user.
+    $modeCases = @(
+      @{ Name = 'an executable launcher keeps its broader mode'; Current = [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute, GroupRead, GroupWrite, GroupExecute, OtherRead, OtherWrite, OtherExecute'; Expected = [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute, GroupRead, GroupWrite, GroupExecute, OtherRead, OtherWrite, OtherExecute' },
+      @{ Name = 'a non-executable launcher gets the official mode'; Current = [System.IO.UnixFileMode]'UserRead, UserWrite, GroupRead, OtherRead'; Expected = $executableMode }
+    )
+    foreach ($case in $modeCases) {
+      $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+      try {
+        [System.IO.File]::SetUnixFileMode($sandbox.LauncherPath, $case.Current)
+        Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive | Out-Null
+        Assert-Equal -Actual ([System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($sandbox.LauncherPath))) -Expected ([System.Convert]::ToBase64String($officialLauncher)) -Message "$($case.Name): the content must be replaced."
+        Assert-Equal -Actual ([System.IO.File]::GetUnixFileMode($sandbox.LauncherPath)) -Expected $case.Expected -Message $case.Name
+      }
+      finally {
+        Remove-LauncherSandbox -Sandbox $sandbox
+      }
     }
   }
 
@@ -749,7 +839,7 @@ try {
     Remove-LauncherSandbox -Sandbox $sandbox
   }
 
-  # A launcher that cannot be replaced is reported with guidance and left unchanged. Root ignores Unix permissions, so skip it there.
+  # GitHub-hosted runners: a launcher that cannot be replaced fails with guidance. Root ignores Unix permissions, so skip it there.
   $canDenyWrites = $IsWindows -or ((& id -u) -ne '0')
   if ($canDenyWrites) {
     $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
@@ -760,9 +850,8 @@ try {
       else {
         [System.IO.File]::SetUnixFileMode($sandbox.LauncherPath, [System.IO.UnixFileMode]'UserRead, GroupRead, OtherRead')
       }
-      $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive
-      Assert-Contains -Text $result.Log -Expected "::warning title=dnx launcher not aligned::Unable to replace '$($sandbox.LauncherPath)'" -Message 'A read-only launcher must be reported.'
-      Assert-Contains -Text $result.Log -Expected 'DOTNET_INSTALL_DIR' -Message 'The warning must explain how to resolve the problem.'
+      Assert-Throws -Action { Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive } -Expected "Unable to replace '$($sandbox.LauncherPath)'"
+      Assert-Throws -Action { Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive } -Expected 'DOTNET_INSTALL_DIR'
       Assert-Equal -Actual ([System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($sandbox.LauncherPath))) -Expected ([System.Convert]::ToBase64String($staleLauncher)) -Message 'A read-only launcher must remain unchanged.'
     }
     finally {
