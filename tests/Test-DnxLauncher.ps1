@@ -240,3 +240,6 @@ switch ($Phase) {
     Assert-ProbeExitCode -Launcher $launcherPath -ExitCode 3 -WorkingDirectory $plainPath -Scenario 'Failing tool after repeated execution'
   }
 }
+
+# Probes intentionally leave non-zero native exit codes; failures throw, so report success explicitly.
+exit 0
