@@ -525,6 +525,7 @@ function Invoke-AlignDnxLauncher {
     [string] $SdkVersion = '11.0.101',
     [string] $ReleasesJson = 'https://example.invalid/11.0/releases.json',
     [string] $RunnerEnvironment = 'github-hosted',
+    [string] $ConfiguredRoot = '',
     [string] $DotnetPath = $Sandbox.DotnetPath,
     [string] $ActiveDnxPath = $Sandbox.LauncherPath,
     [System.Collections.IDictionary] $ExtraReplacements = @{}
@@ -555,6 +556,8 @@ function Invoke-AlignDnxLauncher {
   $script:mockDownloads = 0
 
   $variables = @{
+    GITHUB_ENV = Join-Path $Sandbox.Root 'github-env.txt'
+    DOTNET_ROOT = $ConfiguredRoot
     CB_DOTNET_DNX_SDK_VERSION = $SdkVersion
     CB_DOTNET_DNX_RELEASES_JSON = $ReleasesJson
     RUNNER_TOOL_CACHE = $Sandbox.ToolCache
@@ -632,7 +635,8 @@ try {
 
     $writeTime = (Get-Item -LiteralPath $sandbox.LauncherPath).LastWriteTimeUtc
     Start-Sleep -Milliseconds 50
-    $second = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive
+    $second = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -ConfiguredRoot $sandbox.DotnetRoot
+    Assert-Equal -Actual (Get-Content (Join-Path $sandbox.Root 'github-env.txt') -Raw).Trim() -Expected "DOTNET_ROOT=$($sandbox.DotnetRoot)" -Message 'A configured DOTNET_ROOT must not be exported again.'
     Assert-Equal -Actual $second.Downloads -Expected 0 -Message 'Repeated execution must not download the runtime archive again.'
     Assert-Equal -Actual $second.MetadataRequests -Expected 0 -Message 'Repeated execution must not query release metadata again.'
     Assert-Equal -Actual (Get-Item -LiteralPath $sandbox.LauncherPath).LastWriteTimeUtc -Expected $writeTime -Message 'Repeated execution must not rewrite the launcher.'
@@ -712,6 +716,7 @@ try {
       $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive
       Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $staleLauncher -Message "A launcher must not be downgraded while SDK $newerSdk is installed."
       Assert-Equal -Actual $result.Downloads -Expected 0 -Message 'A skipped launcher must not trigger a download.'
+      Assert-Equal -Actual (Get-Content (Join-Path $sandbox.Root 'github-env.txt') -Raw).Trim() -Expected "DOTNET_ROOT=$($sandbox.DotnetRoot)" -Message 'DOTNET_ROOT must be exported before skipping launcher alignment.'
       Assert-Equal -Actual $result.MetadataRequests -Expected 0 -Message 'A skipped launcher must not query release metadata.'
       Assert-Contains -Text $result.Log -Expected "left unchanged: newer SDK $newerSdk is installed" -Message 'The summary must explain why the launcher was left unchanged.'
     }
