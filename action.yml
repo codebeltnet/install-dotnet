@@ -205,6 +205,10 @@ runs:
       if (-not (Test-Path -LiteralPath (Join-Path $dotnetRoot 'sdk' $sdkVersion 'dotnet.dll'))) {
         throw "SDK $sdkVersion is not installed in the active dotnet root '$dotnetRoot'. Ensure the dotnet on PATH is the installation this action manages."
       }
+      # Preinstalled SDKs skip setup-dotnet, but global tools still need the runtime root.
+      if ([string]::IsNullOrEmpty($env:DOTNET_ROOT)) {
+        "DOTNET_ROOT=$dotnetRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+      }
       $launcherPath = Join-Path $dotnetRoot $launcherName
       # Only ephemeral GitHub-hosted installations are corrected; persistent or shared ones are reported.
       $isHosted = $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
