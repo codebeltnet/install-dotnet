@@ -230,10 +230,21 @@ switch ($Phase) {
     Assert-ProbeExitCode -Launcher $launcherPath -ExitCode 5 -WorkingDirectory $pinnedPath -Scenario 'Failing tool under an incompatible global.json'
 
     Get-LauncherState -Path $launcherPath | ConvertTo-Json | Set-Content -LiteralPath $launcherStatePath
+    # Repeat with all SDKs installed and no DOTNET_ROOT inherited from setup-dotnet.
+    if ($IsMacOS) {
+      'DOTNET_ROOT=' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+    }
   }
 
   'Repeat' {
     Assert-SdksPreserved
+    if ($IsMacOS) {
+      if ($env:DOTNET_ROOT -ne $dotnetRoot) { throw "Expected DOTNET_ROOT '$dotnetRoot', found '$env:DOTNET_ROOT'." }
+      & dotnet tool install --global $probePackage --add-source $feedPath --version 1.0.0
+      if ($LASTEXITCODE -ne 0) { throw "Global tool installation failed with exit code $LASTEXITCODE." }
+      & (Join-Path $HOME '.dotnet/tools/exit-code-probe') 0
+      if ($LASTEXITCODE -ne 0) { throw "Global tool execution failed with exit code $LASTEXITCODE." }
+    }
     $expected = Get-Content -LiteralPath $launcherStatePath -Raw | ConvertFrom-Json
     $actual = Get-LauncherState -Path $launcherPath
     if ($actual.Hash -ne $expected.Hash -or $actual.LastWriteTimeUtc -ne $expected.LastWriteTimeUtc) {
