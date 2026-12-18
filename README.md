@@ -52,7 +52,8 @@ This input controls installation, not which SDK the .NET CLI selects or which ru
 The root `dnx` launcher (`dnx.cmd` on Windows) is not versioned per SDK. `setup-dotnet` keeps any existing launcher when it adds an SDK, so an older SDK's launcher can stay active. Older launchers can report exit code 0 for a failing tool on Windows or fail under a consumer `global.json` pin on Linux and macOS. After the SDKs are ensured, the action aligns the launcher with the newest SDK it ensured:
 
 - The reference is the launcher in the official .NET runtime archive released with that SDK, taken from the channel's `releases.json` and verified with the SHA512 published there. Starting with .NET 11, this archive contains the same launcher as the SDK archive and is about 40 MB instead of 200-320 MB.
-- Only `dnx` or `dnx.cmd` in the root of the active `dotnet` installation is replaced, and only when its content differs. The `dotnet` host, SDKs, runtimes, packs, templates, PATH and environment variables are not changed.
+- Only `dnx` or `dnx.cmd` in the root of the active `dotnet` installation is replaced, and only when its content differs. The `dotnet` host, SDKs, runtimes, packs, templates, and `PATH` are not changed.
+- When `DOTNET_ROOT` is empty, the action sets `DOTNET_ROOT` in `GITHUB_ENV` to the active `dotnet` root directory for later steps so global tools can locate the runtime even if preinstalled SDKs skip `setup-dotnet`. A nonempty `DOTNET_ROOT` is preserved.
 - The verified launcher is cached in the runner tool cache, so later runs on the same runner compare files without downloading. The first check on a runner downloads the runtime archive once.
 - If an SDK newer than that SDK is installed, the launcher is left unchanged, so it is never downgraded.
 - On GitHub-hosted runners, a launcher that needs correction must be downloaded, verified and replaced; otherwise the action fails.
