@@ -204,8 +204,9 @@ function Invoke-ResolveSdkPlan {
 
     # Functions take precedence over cmdlets, so these replace the network and the backoff delay.
     function Invoke-RestMethod {
-      param([string] $Uri, [int] $TimeoutSec)
+      param([string] $Uri, [int] $TimeoutSec, [int] $OperationTimeoutSeconds)
 
+      if ($OperationTimeoutSeconds -le 0) { throw 'A stalled release index response must time out.' }
       $script:mockIndexRequests.Add($Uri)
       $hostName = ([Uri]$Uri).Host
       if ($script:mockSourceFailures[$hostName] -gt 0) {
@@ -575,14 +576,14 @@ function Invoke-AlignDnxLauncher {
     [string] $ConfiguredRoot = '',
     [string] $DotnetPath = $Sandbox.DotnetPath,
     [string] $ActiveDnxPath = $Sandbox.LauncherPath,
-    [System.Collections.IDictionary] $ExtraReplacements = @{}
+    [System.Collections.IDictionary] $ExtraReplacements = @{},
+    [int] $MetadataFailures = 0,
+    [int] $DownloadFailures = 0
   )
 
   $alignScript = Get-RunScript -StepName 'Align dnx launcher with the newest ensured .NET SDK'
   $replacements = [ordered]@{
     '$dotnet = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1' = '$dotnet = [pscustomobject]@{ Source = $script:mockDotnetPath }'
-    '$releases = Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON -MaximumRetryCount 4 -RetryIntervalSec 5' = '$script:mockMetadataRequests++; $releases = $script:mockReleases'
-    'Invoke-WebRequest -Uri $archive.url -OutFile $archivePath -MaximumRetryCount 4 -RetryIntervalSec 5' = '$script:mockDownloads++; Copy-Item -LiteralPath $script:mockArchivePath -Destination $archivePath'
     '$activeDnx = Get-Command dnx -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1' = '$activeDnx = if ($script:mockActiveDnxPath) { [pscustomobject]@{ Source = $script:mockActiveDnxPath } } else { $null }'
   }
   foreach ($extra in $ExtraReplacements.GetEnumerator()) {
@@ -601,6 +602,31 @@ function Invoke-AlignDnxLauncher {
   $script:mockArchivePath = $ArchivePath
   $script:mockMetadataRequests = 0
   $script:mockDownloads = 0
+  $script:mockMetadataFailures = $MetadataFailures
+  $script:mockDownloadFailures = $DownloadFailures
+
+  # Functions take precedence over cmdlets, so these replace the network and the backoff delay.
+  function Invoke-RestMethod {
+    param([string] $Uri, [int] $TimeoutSec, [int] $OperationTimeoutSeconds)
+
+    if ($OperationTimeoutSeconds -le 0) { throw 'A stalled metadata response must time out.' }
+    $script:mockMetadataRequests++
+    if ($script:mockMetadataRequests -le $script:mockMetadataFailures) { throw 'Connection reset by peer (metadata).' }
+    return $script:mockReleases
+  }
+  function Invoke-WebRequest {
+    param([string] $Uri, [string] $OutFile, [int] $TimeoutSec, [int] $OperationTimeoutSeconds)
+
+    if ($OperationTimeoutSeconds -le 0) { throw 'A stalled archive response must time out.' }
+    $script:mockDownloads++
+    if ($script:mockDownloads -le $script:mockDownloadFailures) {
+      # An interrupted transfer leaves a partial file behind.
+      Set-Content -LiteralPath $OutFile -Value 'partial'
+      throw 'The response ended prematurely (archive).'
+    }
+    Copy-Item -LiteralPath $script:mockArchivePath -Destination $OutFile -Force
+  }
+  function Start-Sleep { param([double] $Seconds) }
 
   $variables = @{
     GITHUB_ENV = Join-Path $Sandbox.Root 'github-env.txt'
@@ -688,6 +714,30 @@ try {
     Assert-Equal -Actual $second.MetadataRequests -Expected 0 -Message 'Repeated execution must not query release metadata again.'
     Assert-Equal -Actual (Get-Item -LiteralPath $sandbox.LauncherPath).LastWriteTimeUtc -Expected $writeTime -Message 'Repeated execution must not rewrite the launcher.'
     Assert-Contains -Text $second.Log -Expected 'already current | download: none' -Message 'Diagnostics must state that the launcher was already current.'
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # Interrupted connections are retried, for the metadata as well as for a partially written archive.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+  try {
+    $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -MetadataFailures 1 -DownloadFailures 3
+    Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $officialLauncher -Message 'An interrupted download must be retried.'
+    Assert-Equal -Actual $result.MetadataRequests -Expected 2 -Message 'Interrupted metadata must be requested again.'
+    Assert-Equal -Actual $result.Downloads -Expected 4 -Message 'An interrupted archive must be downloaded again.'
+    Assert-Contains -Text $result.Log -Expected 'attempt 1 of 4): Connection reset by peer (metadata).' -Message 'Each failed metadata request must be logged.'
+    Assert-Contains -Text $result.Log -Expected 'attempt 3 of 4): The response ended prematurely (archive).' -Message 'Each failed archive download must be logged.'
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # Persistent interruptions fail a hosted job with the upstream error and leave the launcher unchanged.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+  try {
+    Assert-Throws -Action { Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -DownloadFailures 4 } -Expected 'The response ended prematurely (archive).'
+    Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $staleLauncher -Message 'A failed download must leave the launcher unchanged.'
   }
   finally {
     Remove-LauncherSandbox -Sandbox $sandbox

@@ -52,6 +52,9 @@ runs:
         'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json',
         'https://raw.githubusercontent.com/dotnet/core/main/release-notes/releases-index.json'
       )
+      # -TimeoutSec only covers the response headers; -OperationTimeoutSeconds (PowerShell 7.4+) also ends a stalled body.
+      $requestTimeout = @{ TimeoutSec = 30 }
+      if ((Get-Command Invoke-RestMethod).Parameters.ContainsKey('OperationTimeoutSeconds')) { $requestTimeout.OperationTimeoutSeconds = 30 }
       $maximumAttempts = 4
       $releaseIndex = $null
       $releaseIndexFailures = [System.Collections.Generic.List[string]]::new()
@@ -62,7 +65,7 @@ runs:
         }
         foreach ($source in $releaseIndexSources) {
           try {
-            $response = Invoke-RestMethod -Uri $source -TimeoutSec 30
+            $response = Invoke-RestMethod -Uri $source @requestTimeout
             if ($null -eq $response -or $null -eq $response.PSObject.Properties['releases-index'] -or @($response.'releases-index' | Where-Object { $null -ne $_ }).Count -eq 0) {
               throw 'The response is not a .NET release index with at least one channel.'
             }
@@ -267,13 +270,36 @@ runs:
       $rid = [System.Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier
       $cachePath = Join-Path $env:RUNNER_TOOL_CACHE 'install-dotnet-dnx' $sdkVersion $rid $launcherName
       $download = 'none'
+
+      # As for the release index, a stalled response body must end the request.
+      $requestTimeout = @{ TimeoutSec = 30 }
+      if ((Get-Command Invoke-RestMethod).Parameters.ContainsKey('OperationTimeoutSeconds')) { $requestTimeout.OperationTimeoutSeconds = 30 }
+      function Invoke-WithRetry {
+        param([scriptblock] $Request)
+
+        # -MaximumRetryCount only retries HTTP error responses, not stalled or interrupted connections.
+        $maximumAttempts = 4
+        for ($attempt = 1; $attempt -le $maximumAttempts; $attempt++) {
+          if ($attempt -gt 1) {
+            Start-Sleep -Seconds ([Math]::Pow(2, $attempt) + (Get-Random -Minimum 0 -Maximum 5))
+          }
+          try {
+            return & $Request
+          }
+          catch {
+            Write-Host "Download failed (attempt $attempt of $maximumAttempts): $($_.Exception.Message)"
+            if ($attempt -eq $maximumAttempts) { throw }
+          }
+        }
+      }
+
       if (-not (Test-Path -LiteralPath $cachePath)) {
         try {
           if ([string]::IsNullOrEmpty($env:CB_DOTNET_DNX_RELEASES_JSON)) {
             Write-Host "::warning title=dnx launcher not aligned::No release metadata channel was found for SDK $sdkVersion. '$launcherPath' was left unchanged."
             return
           }
-          $releases = Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON -MaximumRetryCount 4 -RetryIntervalSec 5
+          $releases = Invoke-WithRetry { Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON @requestTimeout }
           $release = @($releases.releases | Where-Object { @($_.sdks.version) -contains $sdkVersion }) | Select-Object -First 1
           if ($null -eq $release) {
             throw "SDK $sdkVersion was not found in '$env:CB_DOTNET_DNX_RELEASES_JSON', so its official dnx launcher cannot be located."
@@ -289,7 +315,7 @@ runs:
           $reference = $null
           $mode = $null
           try {
-            Invoke-WebRequest -Uri $archive.url -OutFile $archivePath -MaximumRetryCount 4 -RetryIntervalSec 5
+            Invoke-WithRetry { Invoke-WebRequest -Uri $archive.url -OutFile $archivePath @requestTimeout }
             $archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA512).Hash
             if ($archiveHash -ne $archive.hash) {
               throw "SHA512 mismatch for '$($archive.url)'. Expected $($archive.hash) from the official release metadata but downloaded $archiveHash. The archive was rejected."
