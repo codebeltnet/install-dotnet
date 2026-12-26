@@ -96,13 +96,13 @@ function Get-OfficialLauncher {
 
   # Independent oracle: the launcher in the official runtime archive released with this SDK.
   $sdk = [System.Management.Automation.SemanticVersion]$SdkVersion
-  $releases = Invoke-RestMethod -Uri "https://builds.dotnet.microsoft.com/dotnet/release-metadata/$($sdk.Major).$($sdk.Minor)/releases.json"
+  $releases = Invoke-RestMethod -Uri "https://builds.dotnet.microsoft.com/dotnet/release-metadata/$($sdk.Major).$($sdk.Minor)/releases.json" -MaximumRetryCount 4 -RetryIntervalSec 5
   $release = @($releases.releases | Where-Object { @($_.sdks.version) -contains $SdkVersion }) | Select-Object -First 1
   $rid = [System.Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier
   $name = if ($IsWindows) { "dotnet-runtime-$rid.zip" } else { "dotnet-runtime-$rid.tar.gz" }
   $file = @($release.runtime.files | Where-Object { $_.name -eq $name }) | Select-Object -First 1
   $archivePath = Join-Path $WorkPath $name
-  Invoke-WebRequest -Uri $file.url -OutFile $archivePath
+  Invoke-WebRequest -Uri $file.url -OutFile $archivePath -MaximumRetryCount 4 -RetryIntervalSec 5
   if ((Get-FileHash -LiteralPath $archivePath -Algorithm SHA512).Hash -ne $file.hash) {
     throw "The oracle archive $($file.url) failed SHA512 verification."
   }
@@ -121,7 +121,7 @@ function Get-OfficialLauncher {
 
 function Get-ExpectedAuthority {
   # Mirrors the action contract with default inputs: newest installed GA SDK of the current LTS/STS majors.
-  $index = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/dotnet/core/main/release-notes/releases-index.json'
+  $index = Invoke-RestMethod -Uri 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json' -MaximumRetryCount 4 -RetryIntervalSec 5
   $majors = @(
     foreach ($type in @('lts', 'sts')) {
       $channel = @(
