@@ -161,7 +161,9 @@ function Invoke-ResolveSdkPlan {
     [string] $SdkRoot = 'C:\mock',
     [int] $DotnetExitCode = 0,
     [switch] $DotnetUnavailable,
-    [hashtable] $SourceFailures = @{}
+    [hashtable] $SourceFailures = @{},
+    # JSON returned by a host instead of the healthy release index.
+    [hashtable] $SourceResponses = @{}
   )
 
   $resolveScript = Get-RunScript -StepName 'Resolve required .NET SDK versions'
@@ -174,6 +176,7 @@ function Invoke-ResolveSdkPlan {
   $script:mockDotnetSdkLines = @($InstalledSdkVersions | ForEach-Object { "$_ [$SdkRoot]" })
   $script:mockDotnetExitCode = $DotnetExitCode
   $script:mockSourceFailures = $SourceFailures.Clone()
+  $script:mockSourceResponses = $SourceResponses
   $script:mockIndexRequests = [System.Collections.Generic.List[string]]::new()
 
   $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) "install-dotnet-contract-$([Guid]::NewGuid().ToString('N'))"
@@ -208,6 +211,9 @@ function Invoke-ResolveSdkPlan {
       if ($script:mockSourceFailures[$hostName] -gt 0) {
         $script:mockSourceFailures[$hostName]--
         throw "503 (Backend.max_conn reached) from $hostName"
+      }
+      if ($script:mockSourceResponses.ContainsKey($hostName)) {
+        return $script:mockSourceResponses[$hostName] | ConvertFrom-Json
       }
       return $script:mockReleaseIndex
     }
@@ -381,7 +387,8 @@ Assert-SequenceEqual -Actual $missingDotnetResult.MissingVersions -Expected @('1
 foreach ($invalidPrecision in @('', 'latest', 'major.minor')) {
   Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels $stableAndPreviewChannels -InstalledSdkVersions @() -VersionPrecision $invalidPrecision } -Expected 'versionPrecision must be one of: major, minor, patch.'
 }
-Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels @() -InstalledSdkVersions @() } -Expected 'Unable to resolve the current GA LTS or STS .NET SDK'
+$previewOnlyChannels = @($stableAndPreviewChannels | Where-Object { $_.'support-phase' -in @('preview', 'go-live') })
+Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels $previewOnlyChannels -InstalledSdkVersions @() } -Expected 'Unable to resolve the current GA LTS or STS .NET SDK'
 Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels $stableAndPreviewChannels -InstalledSdkVersions @('9.0.318', '10.0.401') -DotnetExitCode 42 } -Expected 'dotnet --list-sdks failed with exit code 42'
 
 $cdnHost = 'builds.dotnet.microsoft.com'
@@ -400,6 +407,15 @@ Assert-SequenceEqual -Actual @($retryResult.IndexRequests | ForEach-Object { ([U
 Assert-Equal -Actual $retryResult.DnxSdkVersion -Expected '10.0.401' -Message 'A retried download must resolve the same plan.'
 
 Assert-Throws -Action { Invoke-ResolveSdkPlan @indexArguments -SourceFailures @{ $cdnHost = 4; $mirrorHost = 4 } } -Expected 'Unable to download the .NET release index'
+
+$invalidIndexError = 'The response is not a .NET release index with at least one channel.'
+foreach ($invalidIndex in @('null', '{}', '{ "releases-index": null }', '{ "releases-index": [] }', '{ "releases-index": [null] }')) {
+  $invalidPrimaryResult = Invoke-ResolveSdkPlan @indexArguments -SourceResponses @{ $cdnHost = $invalidIndex }
+  Assert-SequenceEqual -Actual @($invalidPrimaryResult.IndexRequests | ForEach-Object { ([Uri]$_).Host }) -Expected @($cdnHost, $mirrorHost) -Message "An invalid CDN response must fall back to the GitHub copy: $invalidIndex"
+  Assert-Equal -Actual $invalidPrimaryResult.DnxSdkVersion -Expected '10.0.401' -Message "The plan must be resolved from the healthy GitHub copy: $invalidIndex"
+  Assert-Contains -Text $invalidPrimaryResult.Log -Expected $invalidIndexError -Message "The rejected response must be logged: $invalidIndex"
+  Assert-Throws -Action { Invoke-ResolveSdkPlan @indexArguments -SourceResponses @{ $cdnHost = $invalidIndex; $mirrorHost = $invalidIndex } } -Expected $invalidIndexError
+}
 
 $authorityCases = @(
   @{ Name = 'an installed SDK newer than a missing one is the dnx authority'; Installed = @('10.0.401'); Preview = $false; Precision = 'major'; Expected = '10.0.401'; Channel = '10.0' },

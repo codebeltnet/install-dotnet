@@ -63,8 +63,8 @@ runs:
         foreach ($source in $releaseIndexSources) {
           try {
             $response = Invoke-RestMethod -Uri $source -TimeoutSec 30
-            if ($null -eq $response -or $null -eq $response.PSObject.Properties['releases-index']) {
-              throw 'The response is not a .NET release index.'
+            if ($null -eq $response -or $null -eq $response.PSObject.Properties['releases-index'] -or @($response.'releases-index' | Where-Object { $null -ne $_ }).Count -eq 0) {
+              throw 'The response is not a .NET release index with at least one channel.'
             }
             $releaseIndex = $response
             break
