@@ -119,9 +119,32 @@ function Get-OfficialLauncher {
   return Join-Path $extractPath $launcherName
 }
 
+function Get-ReleaseIndex {
+  # Same sources as the action: an outage it survives through its fallback must not fail this test.
+  $sources = @(
+    'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json',
+    'https://raw.githubusercontent.com/dotnet/core/main/release-notes/releases-index.json'
+  )
+  $failures = [System.Collections.Generic.List[string]]::new()
+  foreach ($source in $sources) {
+    try {
+      $response = Invoke-RestMethod -Uri $source -TimeoutSec 30 -MaximumRetryCount 4 -RetryIntervalSec 5
+      if ($null -eq $response -or $null -eq $response.PSObject.Properties['releases-index'] -or @($response.'releases-index' | Where-Object { $null -ne $_ }).Count -eq 0) {
+        throw 'The response is not a .NET release index with at least one channel.'
+      }
+      return $response
+    }
+    catch {
+      $failures.Add("'$source': $($_.Exception.Message)")
+      Write-Host "Unable to read the .NET release index from $($failures[-1])"
+    }
+  }
+  throw "Unable to download the .NET release index from any source.`n$($failures -join "`n")"
+}
+
 function Get-ExpectedAuthority {
   # Mirrors the action contract with default inputs: newest installed GA SDK of the current LTS/STS majors.
-  $index = Invoke-RestMethod -Uri 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json' -MaximumRetryCount 4 -RetryIntervalSec 5
+  $index = Get-ReleaseIndex
   $majors = @(
     foreach ($type in @('lts', 'sts')) {
       $channel = @(
