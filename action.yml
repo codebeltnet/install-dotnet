@@ -47,7 +47,39 @@ runs:
       $previewSupportPhases = @('preview', 'go-live')
       $includePreview = '${{ inputs.includePreview }}' -eq 'true'
 
-      $releaseIndex = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/dotnet/core/main/release-notes/releases-index.json'
+      # Microsoft's release CDN is authoritative. raw.githubusercontent.com throttles shared runners, so it is only the fallback.
+      $releaseIndexSources = @(
+        'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json',
+        'https://raw.githubusercontent.com/dotnet/core/main/release-notes/releases-index.json'
+      )
+      $maximumAttempts = 4
+      $releaseIndex = $null
+      $releaseIndexFailures = [System.Collections.Generic.List[string]]::new()
+      for ($attempt = 1; $attempt -le $maximumAttempts -and $null -eq $releaseIndex; $attempt++) {
+        if ($attempt -gt 1) {
+          # Exponential backoff with jitter, so parallel jobs do not retry in lockstep.
+          Start-Sleep -Seconds ([Math]::Pow(2, $attempt) + (Get-Random -Minimum 0 -Maximum 5))
+        }
+        foreach ($source in $releaseIndexSources) {
+          try {
+            $response = Invoke-RestMethod -Uri $source -TimeoutSec 30
+            if ($null -eq $response -or $null -eq $response.PSObject.Properties['releases-index']) {
+              throw 'The response is not a .NET release index.'
+            }
+            $releaseIndex = $response
+            break
+          }
+          catch {
+            $failure = "attempt $attempt of $maximumAttempts, '$source': $($_.Exception.Message)"
+            $releaseIndexFailures.Add($failure)
+            Write-Host "Unable to read the .NET release index ($failure)"
+          }
+        }
+      }
+      if ($null -eq $releaseIndex) {
+        throw "Unable to download the .NET release index. Re-run the job, or verify that the runner can reach builds.dotnet.microsoft.com or raw.githubusercontent.com.`n$($releaseIndexFailures -join "`n")"
+      }
+
       $candidateChannels = @(
         $releaseIndex.'releases-index' |
           Where-Object {
@@ -241,7 +273,7 @@ runs:
             Write-Host "::warning title=dnx launcher not aligned::No release metadata channel was found for SDK $sdkVersion. '$launcherPath' was left unchanged."
             return
           }
-          $releases = Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON
+          $releases = Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON -MaximumRetryCount 4 -RetryIntervalSec 5
           $release = @($releases.releases | Where-Object { @($_.sdks.version) -contains $sdkVersion }) | Select-Object -First 1
           if ($null -eq $release) {
             throw "SDK $sdkVersion was not found in '$env:CB_DOTNET_DNX_RELEASES_JSON', so its official dnx launcher cannot be located."
@@ -257,7 +289,7 @@ runs:
           $reference = $null
           $mode = $null
           try {
-            Invoke-WebRequest -Uri $archive.url -OutFile $archivePath
+            Invoke-WebRequest -Uri $archive.url -OutFile $archivePath -MaximumRetryCount 4 -RetryIntervalSec 5
             $archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA512).Hash
             if ($archiveHash -ne $archive.hash) {
               throw "SHA512 mismatch for '$($archive.url)'. Expected $($archive.hash) from the official release metadata but downloaded $archiveHash. The archive was rejected."

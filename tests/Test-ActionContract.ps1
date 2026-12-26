@@ -160,15 +160,12 @@ function Invoke-ResolveSdkPlan {
     [string] $VersionPrecision = 'major',
     [string] $SdkRoot = 'C:\mock',
     [int] $DotnetExitCode = 0,
-    [switch] $DotnetUnavailable
+    [switch] $DotnetUnavailable,
+    [hashtable] $SourceFailures = @{}
   )
 
   $resolveScript = Get-RunScript -StepName 'Resolve required .NET SDK versions'
   $resolveScript = $resolveScript.Replace('${{ inputs.includePreview }}', $IncludePreview.ToString().ToLowerInvariant())
-  $resolveScript = $resolveScript.Replace(
-    '$releaseIndex = Invoke-RestMethod -Uri ''https://raw.githubusercontent.com/dotnet/core/main/release-notes/releases-index.json''',
-    '$releaseIndex = $script:mockReleaseIndex'
-  )
   if ($DotnetUnavailable) {
     $resolveScript = $resolveScript.Replace('$dotnet = Get-Command dotnet -ErrorAction SilentlyContinue', '$dotnet = $null')
   }
@@ -176,6 +173,8 @@ function Invoke-ResolveSdkPlan {
   $script:mockReleaseIndex = [pscustomobject]@{ 'releases-index' = $ReleaseIndexChannels }
   $script:mockDotnetSdkLines = @($InstalledSdkVersions | ForEach-Object { "$_ [$SdkRoot]" })
   $script:mockDotnetExitCode = $DotnetExitCode
+  $script:mockSourceFailures = $SourceFailures.Clone()
+  $script:mockIndexRequests = [System.Collections.Generic.List[string]]::new()
 
   $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) "install-dotnet-contract-$([Guid]::NewGuid().ToString('N'))"
   $outputPath = Join-Path $tempRoot 'github-output.txt'
@@ -200,6 +199,20 @@ function Invoke-ResolveSdkPlan {
       return $script:mockDotnetSdkLines
     }
 
+    # Functions take precedence over cmdlets, so these replace the network and the backoff delay.
+    function Invoke-RestMethod {
+      param([string] $Uri, [int] $TimeoutSec)
+
+      $script:mockIndexRequests.Add($Uri)
+      $hostName = ([Uri]$Uri).Host
+      if ($script:mockSourceFailures[$hostName] -gt 0) {
+        $script:mockSourceFailures[$hostName]--
+        throw "503 (Backend.max_conn reached) from $hostName"
+      }
+      return $script:mockReleaseIndex
+    }
+    function Start-Sleep { param([double] $Seconds) }
+
     $messages = @(& { Invoke-Expression $resolveScript } 6>&1)
 
     $rawOutput = Get-Content -LiteralPath $outputPath -Raw
@@ -208,6 +221,7 @@ function Invoke-ResolveSdkPlan {
       DnxSdkVersion = @(Get-GitHubOutputValues -Text $rawOutput -Name 'dnxSdkVersion') -join ''
       DnxReleasesJson = @(Get-GitHubOutputValues -Text $rawOutput -Name 'dnxReleasesJson') -join ''
       Log = $messages -join "`n"
+      IndexRequests = @($script:mockIndexRequests)
     }
   }
   finally {
@@ -369,6 +383,23 @@ foreach ($invalidPrecision in @('', 'latest', 'major.minor')) {
 }
 Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels @() -InstalledSdkVersions @() } -Expected 'Unable to resolve the current GA LTS or STS .NET SDK'
 Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels $stableAndPreviewChannels -InstalledSdkVersions @('9.0.318', '10.0.401') -DotnetExitCode 42 } -Expected 'dotnet --list-sdks failed with exit code 42'
+
+$cdnHost = 'builds.dotnet.microsoft.com'
+$mirrorHost = 'raw.githubusercontent.com'
+$indexArguments = @{ ReleaseIndexChannels = $stableAndPreviewChannels; InstalledSdkVersions = @('9.0.318', '10.0.401'); IncludePreview = $false }
+
+$healthyResult = Invoke-ResolveSdkPlan @indexArguments
+Assert-SequenceEqual -Actual @($healthyResult.IndexRequests | ForEach-Object { ([Uri]$_).Host }) -Expected @($cdnHost) -Message 'A healthy run must read the release index once, from the Microsoft CDN.'
+
+$fallbackResult = Invoke-ResolveSdkPlan @indexArguments -SourceFailures @{ $cdnHost = 1 }
+Assert-SequenceEqual -Actual @($fallbackResult.IndexRequests | ForEach-Object { ([Uri]$_).Host }) -Expected @($cdnHost, $mirrorHost) -Message 'A failing CDN must fall back to the GitHub copy.'
+Assert-Contains -Text $fallbackResult.Log -Expected 'Backend.max_conn reached' -Message 'The upstream error must remain visible.'
+
+$retryResult = Invoke-ResolveSdkPlan @indexArguments -SourceFailures @{ $cdnHost = 2; $mirrorHost = 2 }
+Assert-SequenceEqual -Actual @($retryResult.IndexRequests | ForEach-Object { ([Uri]$_).Host }) -Expected @($cdnHost, $mirrorHost, $cdnHost, $mirrorHost, $cdnHost) -Message 'Transient failures of both sources must be retried.'
+Assert-Equal -Actual $retryResult.DnxSdkVersion -Expected '10.0.401' -Message 'A retried download must resolve the same plan.'
+
+Assert-Throws -Action { Invoke-ResolveSdkPlan @indexArguments -SourceFailures @{ $cdnHost = 4; $mirrorHost = 4 } } -Expected 'Unable to download the .NET release index'
 
 $authorityCases = @(
   @{ Name = 'an installed SDK newer than a missing one is the dnx authority'; Installed = @('10.0.401'); Preview = $false; Precision = 'major'; Expected = '10.0.401'; Channel = '10.0' },
@@ -534,8 +565,8 @@ function Invoke-AlignDnxLauncher {
   $alignScript = Get-RunScript -StepName 'Align dnx launcher with the newest ensured .NET SDK'
   $replacements = [ordered]@{
     '$dotnet = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1' = '$dotnet = [pscustomobject]@{ Source = $script:mockDotnetPath }'
-    '$releases = Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON' = '$script:mockMetadataRequests++; $releases = $script:mockReleases'
-    'Invoke-WebRequest -Uri $archive.url -OutFile $archivePath' = '$script:mockDownloads++; Copy-Item -LiteralPath $script:mockArchivePath -Destination $archivePath'
+    '$releases = Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON -MaximumRetryCount 4 -RetryIntervalSec 5' = '$script:mockMetadataRequests++; $releases = $script:mockReleases'
+    'Invoke-WebRequest -Uri $archive.url -OutFile $archivePath -MaximumRetryCount 4 -RetryIntervalSec 5' = '$script:mockDownloads++; Copy-Item -LiteralPath $script:mockArchivePath -Destination $archivePath'
     '$activeDnx = Get-Command dnx -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1' = '$activeDnx = if ($script:mockActiveDnxPath) { [pscustomobject]@{ Source = $script:mockActiveDnxPath } } else { $null }'
   }
   foreach ($extra in $ExtraReplacements.GetEnumerator()) {
