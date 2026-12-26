@@ -64,7 +64,7 @@ The runner must be able to reach `builds.dotnet.microsoft.com` the first time it
 
 ### Network resilience
 
-The release index is read from Microsoft's release CDN, `builds.dotnet.microsoft.com`, with the copy in [dotnet/core](https://github.com/dotnet/core/blob/main/release-notes/releases-index.json) on `raw.githubusercontent.com` as fallback. Each failed request is logged. Both sources are tried up to four times with exponential backoff, after which the action fails and lists every error. Launcher metadata and archive downloads are also retried. Installing missing SDKs is handled by `setup-dotnet`.
+The release index is read from Microsoft's release CDN, `builds.dotnet.microsoft.com`, with the copy in [dotnet/core](https://github.com/dotnet/core/blob/main/release-notes/releases-index.json) on `raw.githubusercontent.com` as fallback. Each failed request is logged. Both sources are tried up to four times with exponential backoff, after which the action fails and lists every error. Launcher metadata and archive downloads are tried up to four times in the same way. Interrupted connections count as failures, and with PowerShell 7.4 or later so do responses that send no data for 30 seconds. Installing missing SDKs is handled by `setup-dotnet`.
 
 ### Outputs
 
