@@ -160,15 +160,14 @@ function Invoke-ResolveSdkPlan {
     [string] $VersionPrecision = 'major',
     [string] $SdkRoot = 'C:\mock',
     [int] $DotnetExitCode = 0,
-    [switch] $DotnetUnavailable
+    [switch] $DotnetUnavailable,
+    [hashtable] $SourceFailures = @{},
+    # JSON returned by a host instead of the healthy release index.
+    [hashtable] $SourceResponses = @{}
   )
 
   $resolveScript = Get-RunScript -StepName 'Resolve required .NET SDK versions'
   $resolveScript = $resolveScript.Replace('${{ inputs.includePreview }}', $IncludePreview.ToString().ToLowerInvariant())
-  $resolveScript = $resolveScript.Replace(
-    '$releaseIndex = Invoke-RestMethod -Uri ''https://raw.githubusercontent.com/dotnet/core/main/release-notes/releases-index.json''',
-    '$releaseIndex = $script:mockReleaseIndex'
-  )
   if ($DotnetUnavailable) {
     $resolveScript = $resolveScript.Replace('$dotnet = Get-Command dotnet -ErrorAction SilentlyContinue', '$dotnet = $null')
   }
@@ -176,6 +175,9 @@ function Invoke-ResolveSdkPlan {
   $script:mockReleaseIndex = [pscustomobject]@{ 'releases-index' = $ReleaseIndexChannels }
   $script:mockDotnetSdkLines = @($InstalledSdkVersions | ForEach-Object { "$_ [$SdkRoot]" })
   $script:mockDotnetExitCode = $DotnetExitCode
+  $script:mockSourceFailures = $SourceFailures.Clone()
+  $script:mockSourceResponses = $SourceResponses
+  $script:mockIndexRequests = [System.Collections.Generic.List[string]]::new()
 
   $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) "install-dotnet-contract-$([Guid]::NewGuid().ToString('N'))"
   $outputPath = Join-Path $tempRoot 'github-output.txt'
@@ -200,6 +202,24 @@ function Invoke-ResolveSdkPlan {
       return $script:mockDotnetSdkLines
     }
 
+    # Functions take precedence over cmdlets, so these replace the network and the backoff delay.
+    function Invoke-RestMethod {
+      param([string] $Uri, [int] $TimeoutSec, [int] $OperationTimeoutSeconds)
+
+      if ($OperationTimeoutSeconds -le 0) { throw 'A stalled release index response must time out.' }
+      $script:mockIndexRequests.Add($Uri)
+      $hostName = ([Uri]$Uri).Host
+      if ($script:mockSourceFailures[$hostName] -gt 0) {
+        $script:mockSourceFailures[$hostName]--
+        throw "503 (Backend.max_conn reached) from $hostName"
+      }
+      if ($script:mockSourceResponses.ContainsKey($hostName)) {
+        return $script:mockSourceResponses[$hostName] | ConvertFrom-Json
+      }
+      return $script:mockReleaseIndex
+    }
+    function Start-Sleep { param([double] $Seconds) }
+
     $messages = @(& { Invoke-Expression $resolveScript } 6>&1)
 
     $rawOutput = Get-Content -LiteralPath $outputPath -Raw
@@ -208,6 +228,7 @@ function Invoke-ResolveSdkPlan {
       DnxSdkVersion = @(Get-GitHubOutputValues -Text $rawOutput -Name 'dnxSdkVersion') -join ''
       DnxReleasesJson = @(Get-GitHubOutputValues -Text $rawOutput -Name 'dnxReleasesJson') -join ''
       Log = $messages -join "`n"
+      IndexRequests = @($script:mockIndexRequests)
     }
   }
   finally {
@@ -367,8 +388,35 @@ Assert-SequenceEqual -Actual $missingDotnetResult.MissingVersions -Expected @('1
 foreach ($invalidPrecision in @('', 'latest', 'major.minor')) {
   Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels $stableAndPreviewChannels -InstalledSdkVersions @() -VersionPrecision $invalidPrecision } -Expected 'versionPrecision must be one of: major, minor, patch.'
 }
-Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels @() -InstalledSdkVersions @() } -Expected 'Unable to resolve the current GA LTS or STS .NET SDK'
+$previewOnlyChannels = @($stableAndPreviewChannels | Where-Object { $_.'support-phase' -in @('preview', 'go-live') })
+Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels $previewOnlyChannels -InstalledSdkVersions @() } -Expected 'Unable to resolve the current GA LTS or STS .NET SDK'
 Assert-Throws -Action { Invoke-ResolveSdkPlan -ReleaseIndexChannels $stableAndPreviewChannels -InstalledSdkVersions @('9.0.318', '10.0.401') -DotnetExitCode 42 } -Expected 'dotnet --list-sdks failed with exit code 42'
+
+$cdnHost = 'builds.dotnet.microsoft.com'
+$mirrorHost = 'raw.githubusercontent.com'
+$indexArguments = @{ ReleaseIndexChannels = $stableAndPreviewChannels; InstalledSdkVersions = @('9.0.318', '10.0.401'); IncludePreview = $false }
+
+$healthyResult = Invoke-ResolveSdkPlan @indexArguments
+Assert-SequenceEqual -Actual @($healthyResult.IndexRequests | ForEach-Object { ([Uri]$_).Host }) -Expected @($cdnHost) -Message 'A healthy run must read the release index once, from the Microsoft CDN.'
+
+$fallbackResult = Invoke-ResolveSdkPlan @indexArguments -SourceFailures @{ $cdnHost = 1 }
+Assert-SequenceEqual -Actual @($fallbackResult.IndexRequests | ForEach-Object { ([Uri]$_).Host }) -Expected @($cdnHost, $mirrorHost) -Message 'A failing CDN must fall back to the GitHub copy.'
+Assert-Contains -Text $fallbackResult.Log -Expected 'Backend.max_conn reached' -Message 'The upstream error must remain visible.'
+
+$retryResult = Invoke-ResolveSdkPlan @indexArguments -SourceFailures @{ $cdnHost = 2; $mirrorHost = 2 }
+Assert-SequenceEqual -Actual @($retryResult.IndexRequests | ForEach-Object { ([Uri]$_).Host }) -Expected @($cdnHost, $mirrorHost, $cdnHost, $mirrorHost, $cdnHost) -Message 'Transient failures of both sources must be retried.'
+Assert-Equal -Actual $retryResult.DnxSdkVersion -Expected '10.0.401' -Message 'A retried download must resolve the same plan.'
+
+Assert-Throws -Action { Invoke-ResolveSdkPlan @indexArguments -SourceFailures @{ $cdnHost = 4; $mirrorHost = 4 } } -Expected 'Unable to download the .NET release index'
+
+$invalidIndexError = 'The response is not a .NET release index with at least one channel.'
+foreach ($invalidIndex in @('null', '{}', '{ "releases-index": null }', '{ "releases-index": [] }', '{ "releases-index": [null] }')) {
+  $invalidPrimaryResult = Invoke-ResolveSdkPlan @indexArguments -SourceResponses @{ $cdnHost = $invalidIndex }
+  Assert-SequenceEqual -Actual @($invalidPrimaryResult.IndexRequests | ForEach-Object { ([Uri]$_).Host }) -Expected @($cdnHost, $mirrorHost) -Message "An invalid CDN response must fall back to the GitHub copy: $invalidIndex"
+  Assert-Equal -Actual $invalidPrimaryResult.DnxSdkVersion -Expected '10.0.401' -Message "The plan must be resolved from the healthy GitHub copy: $invalidIndex"
+  Assert-Contains -Text $invalidPrimaryResult.Log -Expected $invalidIndexError -Message "The rejected response must be logged: $invalidIndex"
+  Assert-Throws -Action { Invoke-ResolveSdkPlan @indexArguments -SourceResponses @{ $cdnHost = $invalidIndex; $mirrorHost = $invalidIndex } } -Expected $invalidIndexError
+}
 
 $authorityCases = @(
   @{ Name = 'an installed SDK newer than a missing one is the dnx authority'; Installed = @('10.0.401'); Preview = $false; Precision = 'major'; Expected = '10.0.401'; Channel = '10.0' },
@@ -528,14 +576,14 @@ function Invoke-AlignDnxLauncher {
     [string] $ConfiguredRoot = '',
     [string] $DotnetPath = $Sandbox.DotnetPath,
     [string] $ActiveDnxPath = $Sandbox.LauncherPath,
-    [System.Collections.IDictionary] $ExtraReplacements = @{}
+    [System.Collections.IDictionary] $ExtraReplacements = @{},
+    [int] $MetadataFailures = 0,
+    [int] $DownloadFailures = 0
   )
 
   $alignScript = Get-RunScript -StepName 'Align dnx launcher with the newest ensured .NET SDK'
   $replacements = [ordered]@{
     '$dotnet = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1' = '$dotnet = [pscustomobject]@{ Source = $script:mockDotnetPath }'
-    '$releases = Invoke-RestMethod -Uri $env:CB_DOTNET_DNX_RELEASES_JSON' = '$script:mockMetadataRequests++; $releases = $script:mockReleases'
-    'Invoke-WebRequest -Uri $archive.url -OutFile $archivePath' = '$script:mockDownloads++; Copy-Item -LiteralPath $script:mockArchivePath -Destination $archivePath'
     '$activeDnx = Get-Command dnx -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1' = '$activeDnx = if ($script:mockActiveDnxPath) { [pscustomobject]@{ Source = $script:mockActiveDnxPath } } else { $null }'
   }
   foreach ($extra in $ExtraReplacements.GetEnumerator()) {
@@ -554,6 +602,31 @@ function Invoke-AlignDnxLauncher {
   $script:mockArchivePath = $ArchivePath
   $script:mockMetadataRequests = 0
   $script:mockDownloads = 0
+  $script:mockMetadataFailures = $MetadataFailures
+  $script:mockDownloadFailures = $DownloadFailures
+
+  # Functions take precedence over cmdlets, so these replace the network and the backoff delay.
+  function Invoke-RestMethod {
+    param([string] $Uri, [int] $TimeoutSec, [int] $OperationTimeoutSeconds)
+
+    if ($OperationTimeoutSeconds -le 0) { throw 'A stalled metadata response must time out.' }
+    $script:mockMetadataRequests++
+    if ($script:mockMetadataRequests -le $script:mockMetadataFailures) { throw 'Connection reset by peer (metadata).' }
+    return $script:mockReleases
+  }
+  function Invoke-WebRequest {
+    param([string] $Uri, [string] $OutFile, [int] $TimeoutSec, [int] $OperationTimeoutSeconds)
+
+    if ($OperationTimeoutSeconds -le 0) { throw 'A stalled archive response must time out.' }
+    $script:mockDownloads++
+    if ($script:mockDownloads -le $script:mockDownloadFailures) {
+      # An interrupted transfer leaves a partial file behind.
+      Set-Content -LiteralPath $OutFile -Value 'partial'
+      throw 'The response ended prematurely (archive).'
+    }
+    Copy-Item -LiteralPath $script:mockArchivePath -Destination $OutFile -Force
+  }
+  function Start-Sleep { param([double] $Seconds) }
 
   $variables = @{
     GITHUB_ENV = Join-Path $Sandbox.Root 'github-env.txt'
@@ -641,6 +714,30 @@ try {
     Assert-Equal -Actual $second.MetadataRequests -Expected 0 -Message 'Repeated execution must not query release metadata again.'
     Assert-Equal -Actual (Get-Item -LiteralPath $sandbox.LauncherPath).LastWriteTimeUtc -Expected $writeTime -Message 'Repeated execution must not rewrite the launcher.'
     Assert-Contains -Text $second.Log -Expected 'already current | download: none' -Message 'Diagnostics must state that the launcher was already current.'
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # Interrupted connections are retried, for the metadata as well as for a partially written archive.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+  try {
+    $result = Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -MetadataFailures 1 -DownloadFailures 3
+    Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $officialLauncher -Message 'An interrupted download must be retried.'
+    Assert-Equal -Actual $result.MetadataRequests -Expected 2 -Message 'Interrupted metadata must be requested again.'
+    Assert-Equal -Actual $result.Downloads -Expected 4 -Message 'An interrupted archive must be downloaded again.'
+    Assert-Contains -Text $result.Log -Expected 'attempt 1 of 4): Connection reset by peer (metadata).' -Message 'Each failed metadata request must be logged.'
+    Assert-Contains -Text $result.Log -Expected 'attempt 3 of 4): The response ended prematurely (archive).' -Message 'Each failed archive download must be logged.'
+  }
+  finally {
+    Remove-LauncherSandbox -Sandbox $sandbox
+  }
+
+  # Persistent interruptions fail a hosted job with the upstream error and leave the launcher unchanged.
+  $sandbox = New-LauncherSandbox -CurrentLauncher $staleLauncher
+  try {
+    Assert-Throws -Action { Invoke-AlignDnxLauncher -Sandbox $sandbox -Releases $releases -ArchivePath $runtimeArchive -DownloadFailures 4 } -Expected 'The response ended prematurely (archive).'
+    Assert-LauncherBytes -Path $sandbox.LauncherPath -Expected $staleLauncher -Message 'A failed download must leave the launcher unchanged.'
   }
   finally {
     Remove-LauncherSandbox -Sandbox $sandbox

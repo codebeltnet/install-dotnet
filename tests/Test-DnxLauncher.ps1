@@ -91,18 +91,38 @@ function Assert-SdksPreserved {
   Write-Host "All $($before.Count) previously installed SDKs remain available."
 }
 
+# Like the action: ends stalled responses and also retries interrupted connections, which -MaximumRetryCount does not.
+$requestTimeout = @{ TimeoutSec = 30 }
+if ((Get-Command Invoke-RestMethod).Parameters.ContainsKey('OperationTimeoutSeconds')) { $requestTimeout.OperationTimeoutSeconds = 30 }
+
+function Invoke-WithRetry {
+  param([scriptblock] $Request)
+
+  $maximumAttempts = 4
+  for ($attempt = 1; $attempt -le $maximumAttempts; $attempt++) {
+    if ($attempt -gt 1) { Start-Sleep -Seconds 5 }
+    try {
+      return & $Request
+    }
+    catch {
+      Write-Host "Download failed (attempt $attempt of $maximumAttempts): $($_.Exception.Message)"
+      if ($attempt -eq $maximumAttempts) { throw }
+    }
+  }
+}
+
 function Get-OfficialLauncher {
   param([string] $SdkVersion)
 
   # Independent oracle: the launcher in the official runtime archive released with this SDK.
   $sdk = [System.Management.Automation.SemanticVersion]$SdkVersion
-  $releases = Invoke-RestMethod -Uri "https://builds.dotnet.microsoft.com/dotnet/release-metadata/$($sdk.Major).$($sdk.Minor)/releases.json"
+  $releases = Invoke-WithRetry { Invoke-RestMethod -Uri "https://builds.dotnet.microsoft.com/dotnet/release-metadata/$($sdk.Major).$($sdk.Minor)/releases.json" @requestTimeout }
   $release = @($releases.releases | Where-Object { @($_.sdks.version) -contains $SdkVersion }) | Select-Object -First 1
   $rid = [System.Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier
   $name = if ($IsWindows) { "dotnet-runtime-$rid.zip" } else { "dotnet-runtime-$rid.tar.gz" }
   $file = @($release.runtime.files | Where-Object { $_.name -eq $name }) | Select-Object -First 1
   $archivePath = Join-Path $WorkPath $name
-  Invoke-WebRequest -Uri $file.url -OutFile $archivePath
+  Invoke-WithRetry { Invoke-WebRequest -Uri $file.url -OutFile $archivePath @requestTimeout }
   if ((Get-FileHash -LiteralPath $archivePath -Algorithm SHA512).Hash -ne $file.hash) {
     throw "The oracle archive $($file.url) failed SHA512 verification."
   }
@@ -119,9 +139,32 @@ function Get-OfficialLauncher {
   return Join-Path $extractPath $launcherName
 }
 
+function Get-ReleaseIndex {
+  # Same sources as the action: an outage it survives through its fallback must not fail this test.
+  $sources = @(
+    'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json',
+    'https://raw.githubusercontent.com/dotnet/core/main/release-notes/releases-index.json'
+  )
+  $failures = [System.Collections.Generic.List[string]]::new()
+  foreach ($source in $sources) {
+    try {
+      $response = Invoke-WithRetry { Invoke-RestMethod -Uri $source @requestTimeout }
+      if ($null -eq $response -or $null -eq $response.PSObject.Properties['releases-index'] -or @($response.'releases-index' | Where-Object { $null -ne $_ }).Count -eq 0) {
+        throw 'The response is not a .NET release index with at least one channel.'
+      }
+      return $response
+    }
+    catch {
+      $failures.Add("'$source': $($_.Exception.Message)")
+      Write-Host "Unable to read the .NET release index from $($failures[-1])"
+    }
+  }
+  throw "Unable to download the .NET release index from any source.`n$($failures -join "`n")"
+}
+
 function Get-ExpectedAuthority {
   # Mirrors the action contract with default inputs: newest installed GA SDK of the current LTS/STS majors.
-  $index = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/dotnet/core/main/release-notes/releases-index.json'
+  $index = Get-ReleaseIndex
   $majors = @(
     foreach ($type in @('lts', 'sts')) {
       $channel = @(

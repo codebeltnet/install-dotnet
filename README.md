@@ -1,6 +1,6 @@
 # Install .NET SDK
 
-Install the current [LTS and STS versions](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core) of the .NET SDK with optional support for the current preview/go-live SDK. The action resolves the current GA LTS and STS channels from [.NET releases-index.json](https://github.com/dotnet/core/blob/main/release-notes/releases-index.json) and reuses installed SDKs with the same major version by default. When no installed SDK satisfies the selected precision, it installs the latest exact SDK version for that channel using the official [setup-dotnet action](https://github.com/actions/setup-dotnet). Preview support is resolved only from `preview`/`go-live` channels when requested.
+Install the current [LTS and STS versions](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core) of the .NET SDK with optional support for the current preview/go-live SDK. The action resolves the current GA LTS and STS channels from [.NET releases-index.json](https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json) and reuses installed SDKs with the same major version by default. When no installed SDK satisfies the selected precision, it installs the latest exact SDK version for that channel using the official [setup-dotnet action](https://github.com/actions/setup-dotnet). Preview support is resolved only from `preview`/`go-live` channels when requested.
 
 > This action is part of the Codebelt umbrella and ensures a consistent way of: 
 > 
@@ -61,6 +61,10 @@ The root `dnx` launcher (`dnx.cmd` on Windows) is not versioned per SDK. `setup-
 - When no official launcher is published for the SDK or platform, the action leaves the launcher unchanged and reports a warning that explains why.
 
 The runner must be able to reach `builds.dotnet.microsoft.com` the first time it checks a launcher.
+
+### Network resilience
+
+The release index is read from Microsoft's release CDN, `builds.dotnet.microsoft.com`, with the copy in [dotnet/core](https://github.com/dotnet/core/blob/main/release-notes/releases-index.json) on `raw.githubusercontent.com` as fallback. Each failed request is logged. Both sources are tried up to four times with exponential backoff, after which the action fails and lists every error. Launcher metadata and archive downloads are tried up to four times in the same way. Interrupted connections count as failures, and with PowerShell 7.4 or later so do responses that send no data for 30 seconds. Installing missing SDKs is handled by `setup-dotnet`.
 
 ### Outputs
 
